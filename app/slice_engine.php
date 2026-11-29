@@ -1,8 +1,8 @@
 <?php
 /**
  * AllMyPrinters Slicer — Slice-Kern, GENERIERT aus 3DSEARCH print_slice_lib.php (tools/sync_engine.php). Nicht von Hand ändern.
- * Quelle: print_slice_lib.php, sha256 515da46115148af0, 2026-11-26 19:18 UTC
- * 77 von 117 Funktionen, 19 Konstanten.
+ * Quelle: print_slice_lib.php, sha256 f0f7f9cde74b8f0b, 2026-11-29 14:07 UTC
+ * 77 von 117 Funktionen, 20 Konstanten.
  */
 
 define('PS_DIR', rtrim(getenv('AMP_DATA') ?: '/data', '/') . '/jobs');
@@ -36,6 +36,20 @@ const PS_3MF_KEEP = ['enable_support', 'support_type', 'support_style', 'support
     'support_filament', 'support_interface_filament', 'support_top_z_distance', 'support_bottom_z_distance',
     'support_interface_top_layers', 'support_interface_bottom_layers', 'support_interface_spacing', 'support_interface_pattern',
     'support_object_xy_distance', 'support_interface_not_for_body'];
+/**
+ * Heiz- und Kopfwechsel-Werte, die ein fremdes Projekt nicht mitbringen darf (29.11.2026, G-Code-Prüfung „cold_ext“ am Snapmaker U1):
+ * --load-settings überschreibt nur, was unser Profil nennt — alles andere aus der 3MF gilt weiter. Projekte für Bambu H2D/H2C/X2D
+ * schalten enable_pre_heating ein (Orca: „Multi extruder pre cooling“, M104 T… S25 im laufenden Druck) und vertauschen die Köpfe
+ * (physical_extruder_map 1,0): am U1, Creator 5 und Prusa XL wurde der gerade druckende Kopf abgekühlt. master_extruder_id 2 (H2D) ließ
+ * Orca an Druckern mit einer Düse abstürzen (rc 139: Kobra S1, K2 Plus, Centauri Carbon 2). Werte = Orca-Vorgabe, nur wenn
+ * das Profil des Zieldruckers nichts sagt; Bambu-Drucker bleiben bis auf ooze_prevention, wie sie sind. m = Maschine, p = Prozess, f = Filament.
+ */
+const PS_3MF_RESET = [
+    'm' => ['enable_pre_heating' => '0', 'physical_extruder_map' => ['0'], 'master_extruder_id' => '1', 'wipe_tower_type' => 'type2', 'tool_change_on_wipe_tower' => '0', 'wait_for_temp_on_wipe_tower' => '0'],
+    'p' => ['enable_tower_interface_features' => '0', 'enable_tower_interface_cooldown_during_tower' => '0', 'ooze_prevention' => '0', 'preheat_steps' => '1'],
+    'f' => ['idle_temperature' => ['0'], 'filament_tower_interface_print_temp' => ['-1'], 'filament_flush_temp' => ['0'],
+            'filament_pre_cooling_temperature' => ['0'], 'filament_pre_cooling_temperature_nc' => ['0']],
+];
 // Experten-Einstellungen (23.10.2026, User: „alles, was die Orca-CLI hergibt, plus Stützen und mehrere STL auf einer
 // Platte, aufklappbar“). Prozesswerte landen in p.json und gewinnen über Herstellerprofil und 3MF; leer = wie bisher.
 // Art: f = Zahl (min, max), i = ganze Zahl, pct = Prozent, b = ja/nein, e = Liste erlaubter Orca-Werte.
@@ -1065,12 +1079,16 @@ function ps_slice(array $job): array {
     }
     $job['x_applied'] = $applied;
     $p = ps_flatten($v, 'process', $process, $pover);
+    $reset = $job['ext'] === '3mf' && !ps_orca_self_inherit() ? PS_3MF_RESET : [];   // erst ab Orca 2.5 (AllMyPrinters Slicer)
+    if ($v === 'BBL') $reset = $reset ? ['p' => ['ooze_prevention' => '0']] : [];   // sonst scheitern U1-/XL-Projekte („incorrect slicing parameters“)
+    $m += $reset['m'] ?? [];
+    $p += $reset['p'] ?? [];
     // Filamentprofil aus dem Fach; Farbe des Fachs in den G-Code (Creality CFS und die Anycubic-Cloud gleichen danach ab)
     $xf = $xo['fil'] ?? [];
     foreach (array_keys($xf) as $k) $applied[] = $k;
     $job['x_applied'] = $applied;
     $bed = $job['bed'];
-    $fil_json = function (array $slot, string $file, string $suffix = '') use ($v, $machine, $xf, $bed): string {
+    $fil_json = function (array $slot, string $file, string $suffix = '') use ($v, $machine, $xf, $bed, $reset): string {
         $prof = ps_filament_for($v, $machine, (string)$slot['material']);
         [$fv, $fname] = str_contains($prof, '|') ? explode('|', $prof, 2) : [$v, $prof];
         $fover = ['compatible_printers' => [$machine]];
@@ -1097,6 +1115,7 @@ function ps_slice(array $job): array {
         // Prusa-Startskripte lesen filament_notes[initial_tool] (MBL-Temperatur) — fehlt das Feld, bricht Orca mehrfarbig mit „Indexing an
         // empty vector variable“ ab (XL 5T, MK4/CORE One MMU3, CORE One INDX; Durchlauf aller gängigen Drucker 26.11.2026)
         if (!isset($f['filament_notes'])) $f['filament_notes'] = [''];
+        $f += $reset['f'] ?? [];
         if ($suffix !== '') $f['name'] = ($f['name'] ?? $fname) . $suffix;   // gleiche Namen mehrfach mag Orca nicht
         file_put_contents($file, json_encode($f, JSON_UNESCAPED_SLASHES));
         return $prof;
@@ -1475,13 +1494,17 @@ function ps_orca_self_inherit(): bool {
  * auf die übrigen Köpfe (Startcode spricht alle 4 Köpfe an — Vorheizen, Einziehen, Flusskalibrierung bleiben je Kopf einmal).
  * Gleiche Regeln wie ps_toolchanger_start (einfarbig): T-Zeilen, T bei M104/M109/M568/G10, EXTRUDER=/INDEX=/TOOL=, extruderN.
  */
-function ps_tool_perm(array $tools): array {
+function ps_tool_perm(array $tools, int $heads = 4): array {
     $perm = [];
     foreach ($tools as $src => $v) $perm[(int)$src] = (int)$v[0];
-    $max = max(array_merge(array_keys($perm), array_values($perm), [3]));
-    for ($s = 0; $s <= $max; $s++) if (!isset($perm[$s]) && !in_array($s, $perm, true)) $perm[$s] = $s;
-    $free = array_values(array_diff(range(0, $max), array_values($perm)));
-    for ($s = 0; $s <= $max; $s++) if (!isset($perm[$s])) $perm[$s] = array_shift($free) ?? $s;
+    // Der Startcode nennt die Köpfe 0 … $heads−1 fest. Vergeben ist ein Kopf nur durch Filamente, die selbst so eine Nummer haben —
+    // sonst (Projekt mit 8 Filamenten, benutzt 1, 5 und 7) wurden daraus Köpfe 4 und 6, die es nicht gibt (29.11.2026).
+    $heads = max($heads, max(array_merge([0], array_values($perm))) + 1);
+    $taken = [];
+    foreach ($perm as $s => $t) if ($s < $heads) $taken[$t] = true;
+    for ($s = 0; $s < $heads; $s++) if (!isset($perm[$s]) && !isset($taken[$s])) { $perm[$s] = $s; $taken[$s] = true; }
+    $free = array_values(array_diff(range(0, $heads - 1), array_keys($taken)));
+    for ($s = 0; $s < $heads; $s++) if (!isset($perm[$s])) $perm[$s] = array_shift($free) ?? $s;
     ksort($perm);
     return $perm;
 }
