@@ -16,6 +16,8 @@
  * Kein Konto: das Gerät nennt eine zufällige Kennung (X-AMP-Device, 32 hex). Aufträge gehören nur dieser Kennung.
  * Umgebung (alle optional):
  *   AMP_LIMITS=1        Grenzen wie auf allmyprinters.com: je Gerät 40 Slices/Tag, je Adresse 80/Tag (Standard: aus)
+ *   AMP_LIMITS_FILE=…   (ab 1.0.18) JSON {free, pro, ip} – allmyprinters.com schreibt es aus Admin → Abo; pro null = unbegrenzt.
+ *                       Ein Agent mit AllMyPrinters Pro schickt seinen signierten Plan (X-AMP-Plan) und zählt dann mit „pro“ je Agent.
  *   AMP_QUEUE_MAX=8     wartende/laufende Aufträge gesamt; je Gerät immer nur einer
  *   AMP_CORS=…          erlaubte Herkünfte für Browser-Aufrufe, durch Leerzeichen getrennt (Standard: Android- und iOS-App)
  *   AMP_TRUST_PROXY=1   Client-Adresse aus X-Real-IP (nur hinter eigenem Reverse-Proxy setzen)
@@ -26,6 +28,7 @@ require __DIR__ . '/slice_engine.php';
 const AMP_API = 1;                 // Schnittstellen-Stufe; die App prüft sie beim Verbindungstest
 const AMP_DAY_DEVICE = 40;
 const AMP_DAY_IP = 80;
+const AMP_PLAN_PUB = 'Nh9LLz8BGO+RIvDfGIVRyOLlcW7daBe+iTnU4M0LrLc=';   // öffentlicher Schlüssel der Pläne von allmyprinters.com (wie agent/src/plan.js)
 define('AMP_VERSION', trim((string)@file_get_contents(__DIR__ . '/VERSION')) ?: 'dev');
 define('AMP_DATA', rtrim(getenv('AMP_DATA') ?: '/data', '/'));
 // Erlaubte Herkünfte, durch Leerzeichen getrennt: Android-App-WebView und iOS-App (amp://app, ab 1.0.12)
@@ -34,7 +37,7 @@ define('AMP_ORIGINS', preg_split('/\s+/', trim(getenv('AMP_CORS') ?: 'https://ap
 header('Vary: Origin');
 if (in_array($_SERVER['HTTP_ORIGIN'] ?? '', AMP_ORIGINS, true)) {
     header('Access-Control-Allow-Origin: ' . $_SERVER['HTTP_ORIGIN']);
-    header('Access-Control-Allow-Headers: X-AMP-Device, Content-Type');
+    header('Access-Control-Allow-Headers: X-AMP-Device, X-AMP-Plan, Content-Type');
     header('Access-Control-Allow-Methods: GET, POST, OPTIONS');
     header('Access-Control-Max-Age: 86400');
 }
@@ -87,6 +90,34 @@ function amp_count(string $key, int $max): bool {
     if (random_int(1, 200) === 1) $db->prepare('DELETE FROM hits WHERE day < ?')->execute([gmdate('Y-m-d', time() - 2 * 86400)]);
     $db->commit();
     return $n <= $max;
+}
+
+/** Grenzen aus AMP_LIMITS_FILE (allmyprinters.com, Admin → Abo, 07.12.2026); fehlt die Datei oder ist sie kaputt: feste Werte. */
+function amp_limits(): array {
+    static $c = null;
+    if ($c !== null) return $c;
+    $c = ['free' => AMP_DAY_DEVICE, 'pro' => AMP_DAY_DEVICE, 'ip' => AMP_DAY_IP];
+    $f = (string)(getenv('AMP_LIMITS_FILE') ?: '');
+    $j = $f !== '' && is_file($f) ? json_decode((string)@file_get_contents($f), true) : null;
+    if (is_array($j)) {
+        foreach (['free', 'ip'] as $k) if (is_int($j[$k] ?? null) && $j[$k] >= 0) $c[$k] = $j[$k];
+        if (array_key_exists('pro', $j) && ($j['pro'] === null || (is_int($j['pro']) && $j['pro'] >= 0))) $c['pro'] = $j['pro'];
+    }
+    return $c;
+}
+/** Signierter Plan des Agenten (X-AMP-Plan): Pro oder Beta → Kennung des Agenten (h), sonst null. App-Pläne (k) zählen nicht. */
+function amp_plan_h(): ?string {
+    $t = (string)($_SERVER['HTTP_X_AMP_PLAN'] ?? '');
+    if ($t === '' || strlen($t) > 4000 || !function_exists('sodium_crypto_sign_verify_detached')) return null;
+    $parts = explode('.', $t);
+    if (count($parts) !== 2) return null;
+    $d = fn(string $x) => base64_decode(strtr($x, '-_', '+/') . str_repeat('=', (4 - strlen($x) % 4) % 4), true);
+    $sig = $d($parts[1]); $body = $d($parts[0]); $pub = base64_decode(AMP_PLAN_PUB, true);
+    if (!is_string($sig) || strlen($sig) !== SODIUM_CRYPTO_SIGN_BYTES || !is_string($body)) return null;
+    try { if (!sodium_crypto_sign_verify_detached($sig, $parts[0], $pub)) return null; } catch (Throwable $e) { return null; }
+    $p = json_decode($body, true);
+    if (!is_array($p) || ($p['v'] ?? 0) !== 1 || isset($p['k']) || (int)($p['exp'] ?? 0) < time() || !in_array($p['plan'] ?? '', ['pro', 'beta'], true)) return null;
+    return preg_match('/^[0-9a-f]{32}$/', (string)($p['h'] ?? '')) ? (string)$p['h'] : null;
 }
 
 $a = (string)($_GET['a'] ?? $_POST['a'] ?? '');
@@ -253,7 +284,12 @@ if ($a === 'slice') {
         if ($o['amp_dev'] === $dev && $o['status'] !== 'mapping') $mine++;
     }
     if ($mine >= 1 || $open >= max(1, (int)(getenv('AMP_QUEUE_MAX') ?: 8))) amp_json(['error' => 'queue_full']);
-    if (getenv('AMP_LIMITS') === '1' && (!amp_count('dev:' . $dev, AMP_DAY_DEVICE) || !amp_count('ip:' . amp_ip(), AMP_DAY_IP))) amp_json(['error' => 'too_many']);
+    // Tagesgrenzen (07.12.2026: Werte aus Admin → Abo): Pro je Agent, sonst je Gerät und je Adresse
+    if (getenv('AMP_LIMITS') === '1') {
+        $L = amp_limits(); $ph = amp_plan_h();
+        if ($ph !== null) { if ($L['pro'] !== null && !amp_count('plan:' . $ph, $L['pro'])) amp_json(['error' => 'too_many_pro', 'limit' => $L['pro']]); }
+        elseif (!amp_count('dev:' . $dev, $L['free']) || !amp_count('ip:' . amp_ip(), $L['ip'])) amp_json(['error' => 'too_many', 'limit' => $L['free'], 'pro' => $L['pro']]);
+    }
     $ups = [];
     if (is_array($_FILES['models']['name'] ?? null)) {
         foreach ($_FILES['models']['name'] as $i => $n)

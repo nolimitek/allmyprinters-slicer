@@ -42,6 +42,7 @@ big multi-color models need more.
 | `AMP_PORT` | `8080` | Port inside the container |
 | `AMP_QUEUE_MAX` | `8` | Jobs waiting or slicing at the same time (one per phone) |
 | `AMP_LIMITS` | off | `1` = daily limits per phone (40) and per address (80) — only needed for public servers |
+| `AMP_LIMITS_FILE` | – | JSON file `{"free": 40, "pro": 200, "ip": 80}` overriding those limits, re-read on every job (`pro`: per agent with a valid AllMyPrinters Pro plan, `null` = unlimited) |
 | `AMP_LOG` | off | `1` = request log in `/data/log/slice.log`, kept 30 days |
 | `AMP_HTTP_WORKERS` | `4` | Parallel HTTP processes |
 | `AMP_TRUST_PROXY` | off | `1` = take the client address from `X-Real-IP` (only behind your own reverse proxy) |
