@@ -1,7 +1,7 @@
 <?php
 /**
  * AllMyPrinters Slicer — Slice-Kern, GENERIERT aus 3DSEARCH print_slice_lib.php (tools/sync_engine.php). Nicht von Hand ändern.
- * Quelle: print_slice_lib.php, sha256 f0f7f9cde74b8f0b, 2026-11-29 14:07 UTC
+ * Quelle: print_slice_lib.php, sha256 71060251e20f93bd, 2026-12-12 14:48 UTC
  * 77 von 117 Funktionen, 20 Konstanten.
  */
 
@@ -45,7 +45,9 @@ const PS_3MF_KEEP = ['enable_support', 'support_type', 'support_style', 'support
  * das Profil des Zieldruckers nichts sagt; Bambu-Drucker bleiben bis auf ooze_prevention, wie sie sind. m = Maschine, p = Prozess, f = Filament.
  */
 const PS_3MF_RESET = [
-    'm' => ['enable_pre_heating' => '0', 'physical_extruder_map' => ['0'], 'master_extruder_id' => '1', 'wipe_tower_type' => 'type2', 'tool_change_on_wipe_tower' => '0', 'wait_for_temp_on_wipe_tower' => '0'],
+    // nozzle_volume_type „Hybrid“ (Bambu H3C/H2C, 12.12.2026, Meldung #62): Orca stürzt am U1 beim „Slicing mesh“ ab (Segfault)
+    'm' => ['enable_pre_heating' => '0', 'physical_extruder_map' => ['0'], 'master_extruder_id' => '1', 'wipe_tower_type' => 'type2', 'tool_change_on_wipe_tower' => '0', 'wait_for_temp_on_wipe_tower' => '0',
+            'nozzle_volume_type' => ['Standard']],
     'p' => ['enable_tower_interface_features' => '0', 'enable_tower_interface_cooldown_during_tower' => '0', 'ooze_prevention' => '0', 'preheat_steps' => '1'],
     'f' => ['idle_temperature' => ['0'], 'filament_tower_interface_print_temp' => ['-1'], 'filament_flush_temp' => ['0'],
             'filament_pre_cooling_temperature' => ['0'], 'filament_pre_cooling_temperature_nc' => ['0']],
@@ -1559,6 +1561,8 @@ function ps_run_orca(string $dir, string $outdir, array $inputs, array $extra, s
 /** Ein Orca-Aufruf. Rückgabe [rc, result.json]. $plate: '0' = alle Platten, '1' = Platte 1. $fils: Filamentprofile in T-Reihenfolge. */
 function ps_run_orca_once(string $dir, string $outdir, array $inputs, array $extra, string $plate, array $fils = [], string $arrange = '1'): array {
     @mkdir($outdir);
+    // result.json des vorigen Laufs weg: stürzt Orca ab (kein neues result.json), kam sonst dessen alter Fehler als Grund (Meldung #62)
+    @unlink("$outdir/result.json");
     // Fortschritt (12.10.2026): --pipe schreibt je Schritt eine JSON-Zeile — auch in eine normale Datei, die aber schon
     // existieren muss (sonst schreibt Orca still nichts). Je Lauf leeren: Orca schreibt ab dem Anfang, ohne zu kürzen.
     file_put_contents("$dir/progress.jsonl", '');
