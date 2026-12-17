@@ -49,7 +49,7 @@ foreach (glob(PS_DIR . '/*/job.json') ?: [] as $f) {
 $ver = trim((string)@file_get_contents(__DIR__ . '/VERSION')) ?: 'dev';
 $orca = trim((string)@file_get_contents('/opt/orcaslicer/VERSION')) ?: '?';
 amp_log("AllMyPrinters Slicer $ver ready (OrcaSlicer $orca, port " . (getenv('AMP_PORT') ?: '8080') . ', limits ' . (getenv('AMP_LIMITS') === '1' ? 'on' : 'off')
-    . ', request log ' . (getenv('AMP_LOG') === '1' ? 'on' : 'off') . ')');
+    . ', request log ' . (getenv('AMP_LOG') === '1' ? 'on' : 'off') . ', jobs kept ' . PS_KEEP_HOURS . 'h)');
 
 $clean = 0;
 while (true) {

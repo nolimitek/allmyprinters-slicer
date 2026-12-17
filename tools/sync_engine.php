@@ -23,6 +23,8 @@ const ROOTS = ['ps_machine_list', 'ps_vendors', 'ps_profile_index', 'ps_machine_
 const ROOT_CONSTS = ['PS_DIR', 'PS_MATERIALS', 'PS_X_PROC', 'PS_ORCA'];
 // Pfade der Website → Ordner im Container (Datenträger /data)
 const PATHS = ['PS_DIR' => '/data/jobs', 'PS_PROFILE_DIR' => '/data/profiles', 'PS_THUMB_DIR' => '/data/thumbs', 'PS_FILES_DIR' => '/data/files'];
+// Zahlen der Website, die im Container per Umgebung einstellbar sind: Konstante → [Variable, kleinster, größter Wert]; Standard = Wert der Website
+const ENVS = ['PS_KEEP_HOURS' => ['AMP_KEEP_HOURS', 1, 720]];
 
 // ── oberste Ebene zerlegen: Funktionen (samt Doku-Kommentar davor) und Konstanten ──
 $t = token_get_all($code);
@@ -90,6 +92,11 @@ $h = "<?php\n/**\n * AllMyPrinters Slicer — Slice-Kern, GENERIERT aus 3DSEARCH
 foreach ($consts as $c => $body) {
     if (!isset($needC[$c])) continue;
     if (isset(PATHS[$c])) { $h .= "define('$c', rtrim(getenv('AMP_DATA') ?: '/data', '/') . '" . substr(PATHS[$c], 5) . "');\n"; continue; }
+    if (isset(ENVS[$c])) {
+        if (!preg_match('/=\s*(\d+)\s*;$/', trim($body), $mv)) { fwrite(STDERR, "Konstante ist keine Zahl: $c\n"); exit(1); }
+        [$ev, $lo_, $hi_] = ENVS[$c];
+        $h .= "define('$c', max($lo_, min($hi_, (int)getenv('$ev') ?: {$mv[1]})));\n"; continue;
+    }
     if (str_contains($body, '__DIR__')) { fwrite(STDERR, "Konstante mit Website-Pfad ohne Zuordnung: $c\n"); exit(1); }
     $h .= $body . "\n";
 }

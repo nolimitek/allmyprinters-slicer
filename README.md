@@ -45,9 +45,10 @@ big multi-color models need more.
 | `AMP_LIMITS_FILE` | – | JSON file `{"free": 40, "pro": 200, "ip": 80}` overriding those limits, re-read on every job (`pro`: per agent with a valid AllMyPrinters Pro plan, `null` = unlimited) |
 | `AMP_LOG` | off | `1` = request log in `/data/log/slice.log`, kept 30 days |
 | `AMP_HTTP_WORKERS` | `4` | Parallel HTTP processes |
+| `AMP_KEEP_HOURS` | `24` | Hours until a job (model, G-code, preview) is deleted, 1–720 |
 | `AMP_TRUST_PROXY` | off | `1` = take the client address from `X-Real-IP` (only behind your own reverse proxy) |
 
-Jobs (model, G-code, preview) live in `/data/jobs` and are deleted after 24 hours.
+Jobs (model, G-code, preview) live in `/data/jobs` and are deleted after 24 hours (`AMP_KEEP_HOURS`).
 
 ## Security
 

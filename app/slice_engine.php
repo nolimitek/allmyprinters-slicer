@@ -1,7 +1,7 @@
 <?php
 /**
  * AllMyPrinters Slicer — Slice-Kern, GENERIERT aus 3DSEARCH print_slice_lib.php (tools/sync_engine.php). Nicht von Hand ändern.
- * Quelle: print_slice_lib.php, sha256 71060251e20f93bd, 2026-12-12 14:48 UTC
+ * Quelle: print_slice_lib.php, sha256 71060251e20f93bd, 2026-12-17 13:39 UTC
  * 77 von 117 Funktionen, 20 Konstanten.
  */
 
@@ -10,8 +10,7 @@ const PS_ORCA = '/opt/orcaslicer/squashfs-root/AppRun';
 const PS_PROFILES = '/opt/orcaslicer/squashfs-root/resources/profiles';
 const PS_MAX_BYTES = 80 * 1024 * 1024;
 const PS_TIMEOUT = 240;
-// Sekunden je Slice
-const PS_KEEP_HOURS = 24;
+define('PS_KEEP_HOURS', max(1, min(720, (int)getenv('AMP_KEEP_HOURS') ?: 24)));
 // Eigener G-Code (16.10.2026, Wunsch Lukas): fertig geslicte Datei hochladen → nicht neu slicen, nur Vorschau, dann senden.
 // Vorerst einfarbig (ein Werkzeug); mehrfarbige G-Codes bräuchten eine Zuordnung je Werkzeug → dafür die 3MF nehmen.
 const PS_GCODE_EXT = ['gcode', 'gco', 'g'];
