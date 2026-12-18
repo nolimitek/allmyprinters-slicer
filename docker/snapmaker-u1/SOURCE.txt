@@ -1,0 +1,3 @@
+Snapmaker Orca 2.4.2 (https://github.com/Snapmaker/OrcaSlicer, AGPL-3.0), resources/profiles/Snapmaker
+U1-Profile und ihre Grundprofile: {'process': 41, 'filament': 225}. Umbenannt: {'filament': {'fdm_filament_common': 'fdm_filament_common @U1'}}. Druckerprofil bleibt das von OrcaSlicer.
+Erzeugt mit tools/import_snapmaker_u1.py.

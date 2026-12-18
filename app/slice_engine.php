@@ -1,7 +1,7 @@
 <?php
 /**
  * AllMyPrinters Slicer — Slice-Kern, GENERIERT aus 3DSEARCH print_slice_lib.php (tools/sync_engine.php). Nicht von Hand ändern.
- * Quelle: print_slice_lib.php, sha256 71060251e20f93bd, 2026-12-17 13:39 UTC
+ * Quelle: print_slice_lib.php, sha256 a1674f8325478166, 2026-12-18 18:10 UTC
  * 77 von 117 Funktionen, 20 Konstanten.
  */
 
@@ -356,6 +356,12 @@ function ps_filament_for(string $vendor, string $machine, string $material): str
     // Generic für genau diese Maschine (Creality: „Creality Generic PLA @K2-all“), dann allgemein — erst das
     // Material selbst (PLA-CF, PLA Silk …), dann das Grundmaterial
     if (isset($names["$v GENERIC $mat"])) return $names["$v GENERIC $mat"];
+    // Snapmaker U1 mit den Profilen des Herstellers (Slicer 1.0.21, 18.12.2026): Snapmakers Vorgabe heißt „Generic PLA @U1 0.4 nozzle“
+    // (ohne Herstellername) — sonst fiel „PLA“ auf das allgemeine Orca-Grundprofil (Bett 55 statt 65 °C). Nur U1, andere bleiben wie sie sind.
+    if (str_starts_with($machine, 'Snapmaker U1')) {
+        $gb = preg_match('/PETG|PET|ABS|ASA|TPU|PC|PA|PLA/', $mat, $m0) ? $m0[0] : 'PLA';
+        foreach (["GENERIC $mat", "GENERIC $gb"] as $k) if (isset($names[$k])) return $names[$k];
+    }
     foreach (array_keys($idx) as $n) if (strtoupper($n) === "$v GENERIC $mat") return $n;
     $base = preg_match('/PETG|PET|ABS|ASA|TPU|PC|PA|PLA/', $mat, $m) ? $m[0] : 'PLA';
     foreach (["$v $base", "$v GENERIC $base"] as $k) if (isset($names[$k])) return $names[$k];

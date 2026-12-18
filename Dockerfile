@@ -56,6 +56,12 @@ RUN set -eux; \
     if [ -n "$missing" ]; then echo "$missing" >&2; exit 1; fi
 
 COPY --from=profiles /src/resources/profiles/ /opt/orcaslicer/squashfs-root/resources/profiles/
+# Snapmaker U1: Prozess- und Filamentprofile des Herstellers (Snapmaker Orca) statt der aus OrcaSlicer — Quelle und Gründe in
+# docker/snapmaker-u1/SOURCE.txt und tools/import_snapmaker_u1.py. Das Druckerprofil (Start-G-Code) bleibt das von OrcaSlicer.
+COPY docker/snapmaker-u1/ /tmp/snapmaker-u1/
+COPY docker/u1-swap.php /tmp/u1-swap.php
+RUN php /tmp/u1-swap.php /opt/orcaslicer/squashfs-root/resources/profiles/Snapmaker /tmp/snapmaker-u1 \
+ && rm -rf /tmp/snapmaker-u1 /tmp/u1-swap.php && chmod -R a+rX /opt/orcaslicer/squashfs-root/resources/profiles/Snapmaker
 COPY docker/php.ini /etc/php/8.3/cli/conf.d/99-allmyprinters.ini
 COPY docker/entrypoint.sh /entrypoint.sh
 COPY app/ /app/
