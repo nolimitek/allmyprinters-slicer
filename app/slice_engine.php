@@ -1,8 +1,8 @@
 <?php
 /**
  * AllMyPrinters Slicer — Slice-Kern, GENERIERT aus 3DSEARCH print_slice_lib.php (tools/sync_engine.php). Nicht von Hand ändern.
- * Quelle: print_slice_lib.php, sha256 a1674f8325478166, 2026-12-18 18:10 UTC
- * 77 von 117 Funktionen, 20 Konstanten.
+ * Quelle: print_slice_lib.php, sha256 ebe2d9494a31ca55, 2026-12-19 13:57 UTC
+ * 81 von 121 Funktionen, 20 Konstanten.
  */
 
 define('PS_DIR', rtrim(getenv('AMP_DATA') ?: '/data', '/') . '/jobs');
@@ -72,6 +72,8 @@ const PS_X_PROC = [
     'brim_width' => ['f', 0, 30], 'skirt_loops' => ['i', 0, 10],
     // Reinigungsturm an/aus (25.11.2026, User: „einstellen, ob ich den Reinigungsturm drucken will“); leer = Profil bzw. 3MF
     'enable_prime_tower' => ['b'],
+    // Spülmenge beim Farbwechsel (19.12.2026, Community #102): Faktor auf die Spülmatrix; leer = 1 bzw. Wert der 3MF
+    'flush_multiplier' => ['f', 0.5, 3],
 ];
 // Temperatur (15.11.2026, Community-Wünsche „Set nozzle and bed temperature“): überschreibt das Filamentprofil — gilt für alle
 // Filamente des Drucks. Leer = aus dem Profil. Düse auch für die Stahl-/Messing-Varianten (Orca 2.5: nozzle_temperature_HS/_BRASS).
@@ -1036,6 +1038,100 @@ function ps_bed_misfit(array $job): ?array {
     return (!$fits($size[0], $size[1]) && !$fits($size[1], $size[0])) || $too_high ? ['model' => $size, 'bed' => $bed] : null;
 }
 
+/**
+ * Kobra X (19.12.2026, Community #102 „Farbbluten“; OrcaSlicer #15696): beim Farbwechsel spült die Firmware selbst, alle Spülbefehle im
+ * Profil sind auskommentiert. Wie viel, liest sie aus dem Kopf des G-Codes (project_info, wie Anycubic Slicer Next ihn schreibt) —
+ * Orca schreibt ihn nicht, dann gelten die knappen Werte der Firmware. Nur Drucker, bei denen das belegt ist.
+ */
+function ps_flush_in_header(string $machine): bool { return str_starts_with($machine, 'Anycubic Kobra X '); }
+
+/** Spülmenge in mm³ von Farbe $a nach $b — Orcas Formel (FlushVolCalc.cpp 2.5.2, ohne Messtabelle). $min = Düsenvolumen. */
+function ps_flush_vol(string $a, string $b, float $min): int {
+    $rgb = fn(string $h) => array_map(fn($x) => hexdec($x) / 255, str_split(substr(ltrim($h, '#'), 0, 6), 2));
+    $hsv = function (array $c): array {
+        [$r, $g, $bl] = $c; $mx = max($c); $d = $mx - min($c);
+        $h = $d <= 0 ? 0 : ($mx === $r ? fmod(($g - $bl) / $d + 6, 6) : ($mx === $g ? ($bl - $r) / $d + 2 : ($r - $g) / $d + 4));
+        return [deg2rad($h * 60), $mx > 0 ? $d / $mx : 0, $mx];
+    };
+    $lum = fn(array $c) => $c[0] * 0.3 + $c[1] * 0.59 + $c[2] * 0.11;
+    $ca = $rgb($a); $cb = $rgb($b); [$h1, $s1, $v1] = $hsv($ca); [$h2, $s2, $v2] = $hsv($cb);
+    $hs = min(1.2, hypot(cos($h1) * $s1 * $v1 - cos($h2) * $s2 * $v2, sin($h1) * $s1 * $v1 - sin($h2) * $s2 * $v2));
+    $dl = $lum($cb) - $lum($ca);
+    if ($dl >= 0) $l = pow($dl, 0.7) * 560;
+    else { $l = -$dl * 80; $hs = min(0.67 * $v2 + 0.33 * $v1, $hs); }
+    $hs *= 230;
+    return (int)(max(60, sqrt($hs * $hs + $l * $l + $hs * $l)) + $min);   // Dreieck mit 120° zwischen Farb- und Helligkeitsabstand
+}
+
+/**
+ * Spülmatrix (Zeile = von, Spalte = nach, je Projekt-Filament). Die Werte der 3MF nur, wenn sie zu den gewählten Fächern passen: sonst
+ * gehören sie zu den Farben des Designers (Silber → Weiß 280 mm³, gedruckt wird aber Schwarz → Weiß). Überall 280 = nie
+ * berechnet (unser Platten-Editor schreibt 280). Dazu der Faktor: aus der 3MF, aber nie unter 1 (ohne Angabe nimmt Orca 0,3).
+ * Rückgabe [Matrix, Faktor], null = nichts zu setzen.
+ */
+function ps_flush_matrix(array $job, float $min): ?array {
+    $by = array_column($job['fils'], null, 'ext');
+    $n = max((int)($job['info3mf']['nfil'] ?? 1), max(array_keys($by)));
+    $first = (string)($job['fils'][0]['slot']['color'] ?? '');
+    $ok = fn($c) => preg_match('/^#[0-9a-f]{6}/i', (string)$c) === 1;
+    $cols = []; $same = $job['ext'] === '3mf';
+    for ($e = 1; $e <= $n; $e++) {
+        $c = (string)($by[$e]['slot']['color'] ?? $first);
+        if (!$ok($c)) return null;   // Fach ohne Farbe: nichts zu rechnen, es bleibt bei Orca
+        $cols[] = $c;
+        $o = (string)($by[$e]['project_color'] ?? '');
+        if (isset($by[$e]) && (!$ok($o) || max(array_map(fn($x, $y) => abs(hexdec($x) - hexdec($y)), str_split(substr($o, 1, 6), 2), str_split(substr($c, 1, 6), 2))) > 40)) $same = false;
+    }
+    $q = [];
+    $z = new ZipArchive();
+    if ($job['ext'] === '3mf' && $z->open(ps_job_dir($job['id']) . '/' . $job['file']) === true) {
+        $q = json_decode((string)$z->getFromName('Metadata/project_settings.config'), true) ?: []; $z->close();
+    }
+    $mul = (string)max(1.0, min(3.0, (float)(((array)($q['flush_multiplier'] ?? []))[0] ?? 1)));
+    $fv = array_slice(array_values((array)($q['flush_volumes_matrix'] ?? [])), 0, $n * $n);
+    if ($same && count($fv) === $n * $n && count(array_filter($fv, 'is_numeric')) === $n * $n) {
+        $off = array_map('floatval', array_filter($fv, fn($k) => intdiv($k, $n) !== $k % $n, ARRAY_FILTER_USE_KEY));
+        if ($off && min($off) >= 0 && array_values(array_unique($off)) !== [280.0]) return [array_map('strval', $fv), $mul];
+    }
+    $out = [];
+    foreach ($cols as $i => $a) foreach ($cols as $j => $b) $out[] = $i === $j ? '0' : (string)ps_flush_vol($a, $b, $min);
+    return [$out, $mul];
+}
+
+/**
+ * Spülmengen in den G-Code-Kopf (paint_info, project_info, flush_multiplier_calculate_by_acnext: 1 = „Slicer bestimmt die Menge“).
+ * Nach dem Umnummerieren: Zeilen/Spalten in T-Reihenfolge. Orcas Matrix am Dateiende enthält den Faktor schon → hier immer 1.
+ * Rückgabe: größte Menge in mm³, null = nichts geschrieben.
+ */
+function ps_flush_header(string $gcode, array $fils): ?int {
+    if (!preg_match('/^; flush_volumes_matrix = ([\d., ]+)/m', (string)shell_exec('tail -c 80000 ' . escapeshellarg($gcode)), $mm)) return null;
+    $fv = array_map('floatval', explode(',', $mm[1])); $n = (int)round(sqrt(count($fv)));
+    $use = [];
+    foreach ($fils as $f) if (($f['tool'] ?? null) !== null) $use[(int)$f['tool']] = $f;
+    ksort($use);
+    if (count($use) < 2 || $n * $n !== count($fv) || array_keys($use) !== range(0, count($use) - 1) || max(array_column($use, 'ext')) > $n) return null;
+    $mat = $paint = [];
+    foreach ($use as $t => $a) {
+        foreach ($use as $b) $mat[] = $a['ext'] === $b['ext'] ? 0.0 : (float)$fv[((int)$a['ext'] - 1) * $n + (int)$b['ext'] - 1];
+        $c = preg_match('/^#[0-9a-f]{6}/i', (string)($a['slot']['color'] ?? '')) ? substr($a['slot']['color'], 1, 6) : 'ffffff';
+        $paint[] = ['material_type' => (string)$a['slot']['material'], 'paint_color' => array_map('hexdec', str_split($c, 2)), 'paint_index' => $t];
+    }
+    $k = count($use); $o = JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_PRESERVE_ZERO_FRACTION;
+    $add = '; paint_info = ' . json_encode($paint, $o) . "\n; project_info = " . json_encode(['flush_multiplier' => 1.0,
+        'flush_volumes_chan_multipliers' => array_fill(0, 2 * $k, 1.0), 'flush_volumes_matrix' => $mat, 'flush_volumes_vector' => array_fill(0, 2 * $k, 140.0)], $o)
+        . "\n; flush_multiplier_calculate_by_acnext: 1\n";
+    $in = fopen($gcode, 'r'); $tmp = "$gcode.fl"; $out = fopen($tmp, 'w'); $done = false;
+    for ($i = 0; $i < 60 && !$done && ($l = fgets($in)) !== false; $i++) {
+        if (rtrim($l) === '; HEADER_BLOCK_END') { fwrite($out, $add); $done = true; }
+        fwrite($out, $l);
+    }
+    if ($done) stream_copy_to_stream($in, $out);
+    fclose($in); fclose($out);
+    if (!$done) { unlink($tmp); return null; }
+    rename($tmp, $gcode);
+    return (int)max($mat);
+}
+
 function ps_slice(array $job): array {
     $dir = ps_job_dir($job['id']);
     $v = $job['printer']['vendor']; $machine = $job['printer']['machine'];
@@ -1090,6 +1186,10 @@ function ps_slice(array $job): array {
     if ($v === 'BBL') $reset = $reset ? ['p' => ['ooze_prevention' => '0']] : [];   // sonst scheitern U1-/XL-Projekte („incorrect slicing parameters“)
     $m += $reset['m'] ?? [];
     $p += $reset['p'] ?? [];
+    if (!empty($job['fils']) && ps_flush_in_header($machine) && ($fm = ps_flush_matrix($job, (float)($m['nozzle_volume'] ?? 0)))) {
+        $p['flush_volumes_matrix'] = $fm[0];
+        $p += ['flush_multiplier' => $fm[1]];   // Experten-Einstellung gewinnt
+    }
     // Filamentprofil aus dem Fach; Farbe des Fachs in den G-Code (Creality CFS und die Anycubic-Cloud gleichen danach ab)
     $xf = $xo['fil'] ?? [];
     foreach (array_keys($xf) as $k) $applied[] = $k;
@@ -1291,6 +1391,7 @@ function ps_slice(array $job): array {
         if ($job['printer']['provider'] !== 'creality' && $tm !== 'keep') ps_remap_tools($gcode, $tools, $job['printer']['provider'] === 'moonraker' && $tm === '',
             $job['printer']['provider'] === 'moonraker' && ps_machine_toolchanger((string)$job['printer']['vendor'], (string)$job['printer']['machine']));
     }
+    if ($multi && ps_flush_in_header($machine)) $job['flush'] = ps_flush_header($gcode, $job['fils']);
     $job['slice_seconds'] = round(microtime(true) - $t0, 1);
     $job['profiles'] = ['machine' => $machine, 'process' => $process, 'filament' => $filament];
     // Mehrfarbig: Vorschau in den Farben der gewählten Fächer (T-Nummer im fertigen G-Code → Fachfarbe)
