@@ -1276,7 +1276,8 @@ function ps_slice(array $job): array {
     // Flashforge Creator 5 / 5 Pro (22.11.2026): zusätzlich die vollständige Projektdatei mit G-Code, wie sie der Flashforge-Slicer
     // an den Drucker schickt (ps_ff_full3mf). --min-save lässt die Modellgeometrie weg (SkipModel im Slicer).
     $ff_c5 = ps_ff_c5_model($machine);
-    if ($ff_c5) array_push($xs, '--export-3mf', 'full.3mf', '--min-save');
+    $bb2 = $ff_c5 ? null : ps_bbl_dual_model((string)($job['printer']['vendor'] ?? ''), $m);   // Bambu mit zwei Düsen (20.12.2026)
+    if ($ff_c5 || $bb2) array_push($xs, '--export-3mf', 'full.3mf', '--min-save');
     array_push($xs, ...ps_filament_map($job, $m, count($fil_files)));
     if (!empty($xo['rot'])) $xs[] = '--allow-rotations';
     if (!empty($xo['pause'])) {
@@ -1419,7 +1420,7 @@ function ps_slice(array $job): array {
     try { ps_thumbs_after_slice($dir, $gcode, $m, $job['slot']['color'] ?? null); } catch (Throwable $e) {}
     // Nach allem, was den G-Code noch ändert (Werkzeugwechsel, Vorschaubilder): die Datei bekommt genau diesen G-Code
     unset($job['full3mf']);
-    if ($ff_c5) { try { if (ps_ff_full3mf($dir, $gcode, $ff_c5)) $job['full3mf'] = true; } catch (Throwable $e) {} }
+    if ($ff_c5 || $bb2) { try { if (ps_ff_full3mf($dir, $gcode, $ff_c5 ?: $bb2, (bool)$bb2)) $job['full3mf'] = true; } catch (Throwable $e) {} }
     return $job;
 }
 
@@ -1430,14 +1431,29 @@ function ps_ff_c5_model(string $machine): ?string {
 }
 
 /**
+ * Bambu-Drucker mit zwei Düsen → Modellkennung (X2D = N6, H2D = O1D …), sonst null. Deren Firmware prüft die Angaben zur zweiten Düse in
+ * der .gcode.3mf (Druckstarts 10.–20.12.2026 am X2D: 0500-4046 „The print has stopped because the 3MF file is invalid“ bei der Hülle, die
+ * die App selbst packt — eine Düse, keine filament_maps; fertige Dateien aus dem Slicer liefen). Deshalb geht Orcas eigene Datei mit.
+ */
+function ps_bbl_dual_model(string $vendor, array $m): ?string {
+    if ($vendor !== 'BBL' || count((array)($m['nozzle_diameter'] ?? [])) !== 2) return null;
+    $model = (string)($m['printer_model'] ?? '');
+    if ($model === '' || !preg_match('/^[\w .+-]+$/', $model)) return null;
+    $id = (string)((json_decode((string)@file_get_contents(PS_PROFILES . "/BBL/machine/$model.json"), true) ?: [])['model_id'] ?? '');
+    return preg_match('/^[\w-]{1,20}$/', $id) ? $id : null;
+}
+
+/**
  * Vollständige Druckdatei für den Flashforge Creator 5 → $dir/out/plate_1.3mf. Grundlage ist Orcas eigene Ausgabe
  * (--export-3mf --min-save: project_settings, model_settings, plate_1.json, leeres 3dmodel). Angeglichen an das, was der
  * Flashforge-Slicer schickt (Orca-Flashforge 1.7.15 SendToPrinter.cpp: immer .3mf, WithGcode | SkipModel; Beispieldatei
  * FlashStudio 1.7.6 „c5pro-2color“): slice_info mit printer_model_id, extruder_type / nozzle_volume_type je Kopf und uuid,
  * ohne die Felder, die nur Orca 2.5 schreibt; Vorschaubilder samt Verweisen; G-Code + Prüfsumme = der fertige G-Code.
  * false = nicht gebaut (z. B. andere Platte als 1) — die App nimmt dann ihren bisherigen Weg.
+ * $bbl (20.12.2026, Bambu mit zwei Düsen): slice_info bleibt, wie Orca sie schreibt (Düsen, filament_maps, Gruppen) — nur die Modellkennung,
+ * die Orca auf der Kommandozeile leer lässt, kommt dazu, und die Orca-Versionszeile geht weg.
  */
-function ps_ff_full3mf(string $dir, string $gcode, string $model_id): bool {
+function ps_ff_full3mf(string $dir, string $gcode, string $model_id, bool $bbl = false): bool {
     $src = "$dir/out/full.3mf"; $dst = "$dir/out/plate_1.3mf";
     @unlink($dst);
     if (!is_file($src) || !class_exists('ZipArchive')) return false;
@@ -1448,16 +1464,18 @@ function ps_ff_full3mf(string $dir, string $gcode, string $model_id): bool {
     $rels = $z->getFromName('_rels/.rels');
     if ($info === false || $ms === false || $rels === false || $z->locateName('Metadata/plate_1.gcode') === false
         || !preg_match('/<metadata key="nozzle_diameters" value="([^"]*)"/', $info, $nd)) { $z->close(); @unlink($src); return false; }
-    $heads = max(1, count(explode(',', $nd[1])));
-    $zeros = implode(' ', array_fill(0, $heads, '0'));
-    $info = preg_replace('/(<header_item key="X-BBL-Client-Version" value=")[^"]*"/', '$1"', $info);
     $info = preg_replace('/^\s*<header_item key="OrcaSlicer-Version"[^>]*>\R/m', '', $info);
-    $info = preg_replace('/^(\s*)<\/header>/m', '$1  <uuid value="' . bin2hex(random_bytes(16)) . '"/>' . "\n" . '$1</header>', $info, 1);
-    $info = preg_replace('/(<metadata key="(?:extruder_type|nozzle_volume_type)" value=")[^"]*"/', '${1}' . $zeros . '"', $info);
     $info = preg_replace('/(<metadata key="printer_model_id" value=")[^"]*"/', '${1}' . $model_id . '"', $info);
-    $info = preg_replace('/^\s*<metadata key="(?:enable_filament_dynamic_map|has_filament_switcher)"[^>]*>\R/m', '', $info);
-    $info = preg_replace('/^\s*<nozzle [^>]*>\R/m', '', $info);
-    $info = preg_replace('/(<filament id="[^"]*" tray_info_idx="[^"]*" type="[^"]*" color="[^"]*" used_m="[^"]*" used_g="[^"]*")[^>]*\/>/', '$1 />', $info);
+    if (!$bbl) {
+        $heads = max(1, count(explode(',', $nd[1])));
+        $zeros = implode(' ', array_fill(0, $heads, '0'));
+        $info = preg_replace('/(<header_item key="X-BBL-Client-Version" value=")[^"]*"/', '$1"', $info);
+        $info = preg_replace('/^(\s*)<\/header>/m', '$1  <uuid value="' . bin2hex(random_bytes(16)) . '"/>' . "\n" . '$1</header>', $info, 1);
+        $info = preg_replace('/(<metadata key="(?:extruder_type|nozzle_volume_type)" value=")[^"]*"/', '${1}' . $zeros . '"', $info);
+        $info = preg_replace('/^\s*<metadata key="(?:enable_filament_dynamic_map|has_filament_switcher)"[^>]*>\R/m', '', $info);
+        $info = preg_replace('/^\s*<nozzle [^>]*>\R/m', '', $info);
+        $info = preg_replace('/(<filament id="[^"]*" tray_info_idx="[^"]*" type="[^"]*" color="[^"]*" used_m="[^"]*" used_g="[^"]*")[^>]*\/>/', '$1 />', $info);
+    }
     $z->addFromString('Metadata/slice_info.config', $info);
     // Bilder: ohne Oberfläche erzeugt Orca keine — unser Modellbild (ps_thumbs_after_slice) in den Größen des Slicers
     if (is_file("$dir/thumb.png") && ($im = @imagecreatefrompng("$dir/thumb.png"))) {

@@ -11,7 +11,7 @@
  *   GET  ?a=job&job=…                      Stand, dazu plan = Gramm je Fach
  *   GET  ?a=preview&job=…                  3D-Vorschau (binär, gzip)
  *   GET  ?a=gcode&job=…                    fertiger G-Code
- *   GET  ?a=full3mf&job=…                  vollständige Projektdatei mit G-Code (nur wenn job.full3mf gesetzt: Flashforge Creator 5)
+ *   GET  ?a=full3mf&job=…                  vollständige Projektdatei mit G-Code (nur wenn job.full3mf gesetzt: Flashforge Creator 5, ab 1.0.25 Bambu mit zwei Düsen)
  *
  * Kein Konto: das Gerät nennt eine zufällige Kennung (X-AMP-Device, 32 hex). Aufträge gehören nur dieser Kennung.
  * Umgebung (alle optional):
