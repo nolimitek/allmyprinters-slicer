@@ -16,8 +16,10 @@
  * Kein Konto: das Gerät nennt eine zufällige Kennung (X-AMP-Device, 32 hex). Aufträge gehören nur dieser Kennung.
  * Umgebung (alle optional):
  *   AMP_LIMITS=1        Grenzen wie auf allmyprinters.com: je Gerät 40 Slices/Tag, je Adresse 80/Tag (Standard: aus)
- *   AMP_LIMITS_FILE=…   (ab 1.0.18) JSON {free, pro, ip} – allmyprinters.com schreibt es aus Admin → Abo; pro null = unbegrenzt.
- *                       Ein Agent mit AllMyPrinters Pro schickt seinen signierten Plan (X-AMP-Plan) und zählt dann mit „pro“ je Agent.
+ *   AMP_LIMITS_FILE=…   (ab 1.0.18) JSON {free, agent, pro, ip} – allmyprinters.com schreibt es aus Admin → Abo; pro null = unbegrenzt.
+ *                       Ein Agent schickt seinen signierten Plan (X-AMP-Plan) und zählt je Agent: mit Pro bis „pro“, sonst bis „agent“
+ *                       (ab 1.0.23; fehlt der Wert, gilt „free“). „free“ und „ip“ gelten für die App ohne Agent.
+ *                       Die Antwort auf a=slice nennt ab 1.0.23 left/limit (Rest für heute) sowie agent/pro.
  *   AMP_QUEUE_MAX=8     wartende/laufende Aufträge gesamt; je Gerät immer nur einer
  *   AMP_CORS=…          erlaubte Herkünfte für Browser-Aufrufe, durch Leerzeichen getrennt (Standard: Android- und iOS-App)
  *   AMP_TRUST_PROXY=1   Client-Adresse aus X-Real-IP (nur hinter eigenem Reverse-Proxy setzen)
@@ -74,8 +76,8 @@ function amp_log(string $dev, string $a, string $extra = ''): void {
     }
     fclose($fh);
 }
-/** Tageszähler (SQLite statt APCu: der eingebaute Server läuft mit mehreren Prozessen, APCu teilt nichts zwischen ihnen). */
-function amp_count(string $key, int $max): bool {
+/** Tageszähler, zählt eins hoch und gibt den neuen Stand zurück (SQLite statt APCu: der eingebaute Server läuft mit mehreren Prozessen, APCu teilt nichts zwischen ihnen). */
+function amp_hit(string $key): int {
     static $db = null;
     if (!$db) {
         $db = new PDO('sqlite:' . AMP_DATA . '/limits.sqlite', null, null, [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION, PDO::ATTR_TIMEOUT => 5]);
@@ -89,24 +91,25 @@ function amp_count(string $key, int $max): bool {
     $n = (int)$st->fetchColumn();
     if (random_int(1, 200) === 1) $db->prepare('DELETE FROM hits WHERE day < ?')->execute([gmdate('Y-m-d', time() - 2 * 86400)]);
     $db->commit();
-    return $n <= $max;
+    return $n;
 }
 
 /** Grenzen aus AMP_LIMITS_FILE (allmyprinters.com, Admin → Abo, 07.12.2026); fehlt die Datei oder ist sie kaputt: feste Werte. */
 function amp_limits(): array {
     static $c = null;
     if ($c !== null) return $c;
-    $c = ['free' => AMP_DAY_DEVICE, 'pro' => AMP_DAY_DEVICE, 'ip' => AMP_DAY_IP];
+    $c = ['free' => AMP_DAY_DEVICE, 'agent' => null, 'pro' => AMP_DAY_DEVICE, 'ip' => AMP_DAY_IP];
     $f = (string)(getenv('AMP_LIMITS_FILE') ?: '');
     $j = $f !== '' && is_file($f) ? json_decode((string)@file_get_contents($f), true) : null;
     if (is_array($j)) {
-        foreach (['free', 'ip'] as $k) if (is_int($j[$k] ?? null) && $j[$k] >= 0) $c[$k] = $j[$k];
+        foreach (['free', 'agent', 'ip'] as $k) if (is_int($j[$k] ?? null) && $j[$k] >= 0) $c[$k] = $j[$k];
         if (array_key_exists('pro', $j) && ($j['pro'] === null || (is_int($j['pro']) && $j['pro'] >= 0))) $c['pro'] = $j['pro'];
     }
+    $c['agent'] ??= $c['free'];
     return $c;
 }
-/** Signierter Plan des Agenten (X-AMP-Plan): Pro oder Beta → Kennung des Agenten (h), sonst null. App-Pläne (k) zählen nicht. */
-function amp_plan_h(): ?string {
+/** Signierter Plan des Agenten (X-AMP-Plan) → [Kennung des Agenten, Pro oder Beta?], sonst null. App-Pläne (k) zählen nicht. */
+function amp_plan(): ?array {
     $t = (string)($_SERVER['HTTP_X_AMP_PLAN'] ?? '');
     if ($t === '' || strlen($t) > 4000 || !function_exists('sodium_crypto_sign_verify_detached')) return null;
     $parts = explode('.', $t);
@@ -116,8 +119,8 @@ function amp_plan_h(): ?string {
     if (!is_string($sig) || strlen($sig) !== SODIUM_CRYPTO_SIGN_BYTES || !is_string($body)) return null;
     try { if (!sodium_crypto_sign_verify_detached($sig, $parts[0], $pub)) return null; } catch (Throwable $e) { return null; }
     $p = json_decode($body, true);
-    if (!is_array($p) || ($p['v'] ?? 0) !== 1 || isset($p['k']) || (int)($p['exp'] ?? 0) < time() || !in_array($p['plan'] ?? '', ['pro', 'beta'], true)) return null;
-    return preg_match('/^[0-9a-f]{32}$/', (string)($p['h'] ?? '')) ? (string)$p['h'] : null;
+    if (!is_array($p) || ($p['v'] ?? 0) !== 1 || isset($p['k']) || (int)($p['exp'] ?? 0) < time() || !in_array($p['plan'] ?? '', ['free', 'pro', 'beta'], true)) return null;
+    return preg_match('/^[0-9a-f]{32}$/', (string)($p['h'] ?? '')) ? [(string)$p['h'], $p['plan'] !== 'free'] : null;
 }
 
 $a = (string)($_GET['a'] ?? $_POST['a'] ?? '');
@@ -284,11 +287,19 @@ if ($a === 'slice') {
         if ($o['amp_dev'] === $dev && $o['status'] !== 'mapping') $mine++;
     }
     if ($mine >= 1 || $open >= max(1, (int)(getenv('AMP_QUEUE_MAX') ?: 8))) amp_json(['error' => 'queue_full']);
-    // Tagesgrenzen (07.12.2026: Werte aus Admin → Abo): Pro je Agent, sonst je Gerät und je Adresse
+    // Tagesgrenzen (Werte aus Admin → Abo): Agent mit Pro, Agent ohne Pro (20.12.2026, eigener Zähler – teilt ihn nicht mehr mit den Handys im Haus),
+    // sonst App je Gerät und je Adresse. $q = was heute noch übrig ist (für den Hinweis in App und Agent)
+    $q = [];
     if (getenv('AMP_LIMITS') === '1') {
-        $L = amp_limits(); $ph = amp_plan_h();
-        if ($ph !== null) { if ($L['pro'] !== null && !amp_count('plan:' . $ph, $L['pro'])) amp_json(['error' => 'too_many_pro', 'limit' => $L['pro']]); }
-        elseif (!amp_count('dev:' . $dev, $L['free']) || !amp_count('ip:' . amp_ip(), $L['ip'])) amp_json(['error' => 'too_many', 'limit' => $L['free'], 'pro' => $L['pro']]);
+        $L = amp_limits(); $pl = amp_plan(); $lim = !$pl ? $L['free'] : ($pl[1] ? $L['pro'] : $L['agent']); $left = null;
+        if ($pl && $pl[1]) { if ($lim !== null) $left = $lim - amp_hit('plan:' . $pl[0]); }
+        elseif ($pl) { $left = $lim - amp_hit('ag:' . $pl[0]); if ($left >= 0) $left = min($left, max($L['ip'], 3 * $lim) - amp_hit('agip:' . amp_ip())); }
+        else { $left = $lim - amp_hit('dev:' . $dev); if ($left >= 0) $left = min($left, $L['ip'] - amp_hit('ip:' . amp_ip())); }
+        if ($left !== null) {
+            $q = ['limit' => $lim, 'agent' => $L['agent'], 'pro' => $L['pro']];
+            if ($left < 0) amp_json(['error' => $pl && $pl[1] ? 'too_many_pro' : 'too_many'] + $q);
+            $q = ['left' => $left] + $q;
+        }
     }
     $ups = [];
     if (is_array($_FILES['models']['name'] ?? null)) {
@@ -313,7 +324,7 @@ if ($a === 'slice') {
     amp_log($dev, 'slice', $r['id'] . ' ' . $r['ext'] . ' ' . (int)($main['size'] ?? 0) . ' ' . $printer['vendor'] . '|' . $printer['machine']);
     amp_json(['ok' => true, 'job' => $r['id'], 'supports' => $r['supports'], 'gcode' => !empty($r['gcode']),
               'info3mf' => $r['info3mf'] ? array_diff_key($r['info3mf'], ['keep' => 1]) + ['keep' => array_keys($r['info3mf']['keep'])] : null,
-              'mapping' => $r['status'] === 'mapping' ? ps_map_view($r, $printer) : null]);
+              'mapping' => $r['status'] === 'mapping' ? ps_map_view($r, $printer) : null] + $q);
 }
 
 if ($a === 'map') {
