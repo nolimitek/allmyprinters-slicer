@@ -487,6 +487,20 @@ function ps_fils_resolve(array $printer, array $want): array|string {
 }
 
 /**
+ * Bambu mit zwei Düsen (X2D, H2D, H2C; 20.12.2026): jedes AMS hängt fest an einer Düse. Ohne Vorgabe verteilt Orca die Filamente selbst
+ * („Auto For Flush“, einfarbig immer links) — der Drucker könnte das Fach dann gar nicht zuführen. Die App nennt je Fach die Düse ('noz':
+ * 1 links, 2 rechts). Rückgabe: Orca-Schalter; leer = Orca entscheidet wie bisher (eine Düse, Düse unbekannt, Filament Track Switch).
+ */
+function ps_filament_map(array $job, array $m, int $n): array {
+    if (($job['printer']['vendor'] ?? '') !== 'BBL' || count((array)($m['nozzle_diameter'] ?? [])) !== 2) return [];
+    $use = !empty($job['fils']) ? array_map(fn($f) => $f['slot'], array_column($job['fils'], null, 'ext')) : [1 => $job['slot'] ?? []];
+    foreach ($use as $s) if (empty($s['noz'])) return [];
+    $first = (int)reset($use)['noz']; $map = [];
+    for ($e = 1; $e <= $n; $e++) $map[] = (int)($use[$e]['noz'] ?? $first);
+    return ['--filament-map', implode(',', $map), '--filament-map-mode', 'Manual'];
+}
+
+/**
  * Nivellier-Befehl in den Start-G-Code: direkt nach dem letzten Referenzfahren (G28 oder Startmakro wie START_PRINT/
  * PRINT_START, das selbst referenziert) vor der ersten Extrusion (Spülstreifen). Nicht hinter M190/M109: Profile
  * fahren vorher an die Startposition des Spülstreifens (Kobra: G1 Y1.0 Z0.3), die die Messfahrt zunichtemachen würde.
@@ -1263,6 +1277,7 @@ function ps_slice(array $job): array {
     // an den Drucker schickt (ps_ff_full3mf). --min-save lässt die Modellgeometrie weg (SkipModel im Slicer).
     $ff_c5 = ps_ff_c5_model($machine);
     if ($ff_c5) array_push($xs, '--export-3mf', 'full.3mf', '--min-save');
+    array_push($xs, ...ps_filament_map($job, $m, count($fil_files)));
     if (!empty($xo['rot'])) $xs[] = '--allow-rotations';
     if (!empty($xo['pause'])) {
         // Werkzeugwechsel nach Höhe aus der 3MF (layer_tc, 26.11.2026) gingen dabei verloren → mitschicken, Modus wie in der 3MF

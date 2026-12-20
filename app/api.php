@@ -168,7 +168,9 @@ function amp_printer(array $r): ?array {
         $filled = $mat || !empty($s['filled']);
         if ($filled && empty($s['single'])) $has_box = true;
         if ($filled) $any = true;
-        $slots[] = ['index' => $i, 'label' => mb_substr((string)($s['label'] ?? $i + 1), 0, 8), 'material' => $mat, 'color' => $col, 'remain' => null, 'locked' => false];
+        $slots[] = ['index' => $i, 'label' => mb_substr((string)($s['label'] ?? $i + 1), 0, 8), 'material' => $mat, 'color' => $col, 'remain' => null, 'locked' => false]
+            // Zwei-Düsen-Bambu (X2D/H2D, 20.12.2026): an welcher Düse das Fach hängt, 1 = links, 2 = rechts (Orcas filament_map)
+            + (in_array((int)($s['noz'] ?? 0), [1, 2], true) ? ['noz' => (int)$s['noz']] : []);
     }
     $tool0 = $ttg = null;
     // Bambu/Elegoo/Creality/Flashforge/Anycubic-LAN: das Fach setzt der Startbefehl — kein eingefügtes T<n>, kein Mehrfarb-Umschreiben
