@@ -77,7 +77,42 @@ const PS_X_PROC = [
 ];
 // Temperatur (15.11.2026, Community-Wünsche „Set nozzle and bed temperature“): überschreibt das Filamentprofil — gilt für alle
 // Filamente des Drucks. Leer = aus dem Profil. Düse auch für die Stahl-/Messing-Varianten (Orca 2.5: nozzle_temperature_HS/_BRASS).
-const PS_X_FIL = ['nozzle_temperature' => ['i', 150, 350], 'nozzle_temperature_initial_layer' => ['i', 150, 350], 'bed_temperature' => ['i', 0, 130]];
+// Höchsttempo (21.12.2026, User: Overture TPU 95A am U1 — Snapmakers TPU-Profil erlaubt 10,5 mm³/s, die Spule sagt 20–40 mm/s):
+// mm/s wie auf der Spule, umgerechnet in filament_max_volumetric_speed (× Schichthöhe × Linienbreite) — Orca bremst damit jede
+// Druckbewegung, auch bei 3MF mit eigenen Geschwindigkeiten. Nur bremsen, nie schneller als das Profil (ps_vol_cap).
+const PS_X_FIL = ['nozzle_temperature' => ['i', 150, 350], 'nozzle_temperature_initial_layer' => ['i', 150, 350], 'bed_temperature' => ['i', 0, 130],
+                  'max_speed' => ['i', 5, 1000]];
+// Druckgeschwindigkeiten des Prozessprofils, aus denen der Standard für „Höchsttempo“ kommt (schnellste Druckbewegung, ohne Fahrwege)
+const PS_SPEED_KEYS = ['outer_wall_speed', 'inner_wall_speed', 'sparse_infill_speed', 'internal_solid_infill_speed', 'top_surface_speed'];
+
+/** Schmalste Linienbreite (mm) der sichtbaren Linien (Wände, Deckfläche): Zahl, Prozent der Düse oder 0 = automatisch (Düse × 1,125).
+ *  Die schmalste, damit „Höchsttempo“ wirklich eine Obergrenze ist — breitere Linien werden bei gleichem Volumenfluss langsamer. */
+function ps_line_w(array $p, array $m): float {
+    $nd = (float)(((array)($m['nozzle_diameter'] ?? [0.4]))[0] ?? 0.4) ?: 0.4;
+    $w = [];
+    foreach (['outer_wall_line_width', 'inner_wall_line_width', 'top_surface_line_width', 'line_width'] as $k) {
+        $raw = trim((string)(((array)($p[$k] ?? ''))[0] ?? ''));
+        if (str_ends_with($raw, '%') && ($pc = (float)$raw) > 0) $w[] = $nd * $pc / 100;
+        elseif (is_numeric($raw) && (float)$raw > 0) $w[] = (float)$raw;
+    }
+    return $w ? min($w) : $nd * 1.125;
+}
+
+/** Querschnitt (mm²) der schmalsten Linie bei der Schichthöhe des Profils — wie Orca (Flow.cpp): Rechteck mit runden Seiten,
+ *  h × (w − h × (1 − π/4)). Mit w × h lag das Tempo ~12 % über dem eingestellten Wert (Probe 21.12.2026, Kobra S1 100 → 114 mm/s). */
+function ps_line_area(array $p, array $m): float {
+    $lh = (float)(((array)($p['layer_height'] ?? [0.2]))[0] ?? 0.2) ?: 0.2;
+    $w = ps_line_w($p, $m);
+    return $lh * max($w - $lh * (1 - M_PI / 4), $lh * M_PI / 4);
+}
+
+/** Höchsttempo (mm/s) → Volumenfluss (mm³/s) für diese Schichthöhe/Linienbreite, nie über dem Wert des Filamentprofils (0 = ohne Grenze). */
+function ps_vol_cap(int $mms, array $p, array $m, $prof_cap): string {
+    $cap = $mms * ps_line_area($p, $m);
+    $pc = (float)(((array)$prof_cap)[0] ?? 0);
+    if ($pc > 0) $cap = min($cap, $pc);
+    return rtrim(rtrim(sprintf('%.2F', max(0.1, $cap)), '0'), '.');
+}
 const PS_STL_MAX = 20;
 // STL-Dateien je Platte (PHP max_file_uploads = 20)
 const PS_STL_MAX_OBJS = 200;
@@ -297,10 +332,16 @@ function ps_bed_temp_fill(array $f, string $bed): array {
 function ps_xdef(string $vendor, string $machine, string $nozzle = '', string $material = '', string $bed = 'textured'): array {
     if ($nozzle !== '' && ($var = ps_nozzle_variant($vendor, $machine, $nozzle))) $machine = $var;
     $vals = [];
+    $pr = null; $mach = [];
     try {
         $pr = ps_flatten($vendor, 'process', ps_process_for($vendor, $machine));
         foreach (array_keys(PS_X_PROC) as $k) if (isset($pr[$k]) && !is_array($pr[$k])) $vals[$k] = (string)$pr[$k];
         if (($pr['support_style'] ?? '') === 'organic' && ($vals['support_type'] ?? '') === 'tree(auto)') $vals['support_type'] = 'organic';
+        try { $mach = ps_flatten($vendor, 'machine', $machine); } catch (Throwable $e) { $mach = []; }
+        // Höchsttempo: schnellste Druckbewegung des Profils (ohne Material) — mit Material unten durch dessen Volumenfluss begrenzt
+        $sp = 0.0;
+        foreach (PS_SPEED_KEYS as $k) { $x = ((array)($pr[$k] ?? []))[0] ?? null; if (is_numeric($x)) $sp = max($sp, (float)$x); }
+        if ($sp > 0) $vals['max_speed'] = (string)(int)round($sp);
     } catch (Throwable $e) { /* ohne Platzhalter */ }
     if ($material !== '' && mb_strlen($material) <= 30) {
         try {
@@ -310,6 +351,12 @@ function ps_xdef(string $vendor, string $machine, string $nozzle = '', string $m
             $one = fn($k) => ($x = ((array)($f[$k] ?? []))[0] ?? null) !== null && is_numeric($x) ? (string)(int)$x : null;
             foreach (['nozzle_temperature', 'nozzle_temperature_initial_layer'] as $k) if (($x = $one($k)) !== null) $vals[$k] = $x;
             if (($x = $one($bed === 'smooth' ? 'hot_plate_temp' : 'textured_plate_temp')) !== null && $x !== '0') $vals['bed_temperature'] = $x;
+            // Höchsttempo: was der Volumenfluss des Filamentprofils bei Standard-Schicht und -Linienbreite zulässt
+            $vc = (float)(((array)($f['filament_max_volumetric_speed'] ?? []))[0] ?? 0);
+            if ($vc > 0 && $pr) {
+                $sv = (int)round($vc / ps_line_area($pr, $mach));
+                if ($sv > 0 && (!isset($vals['max_speed']) || $sv < (int)$vals['max_speed'])) $vals['max_speed'] = (string)$sv;
+            }
         } catch (Throwable $e) { /* ohne Temperatur-Platzhalter */ }
     }
     return ['vals' => $vals, 'caps' => ps_machine_caps($vendor, $machine)];
@@ -1209,7 +1256,7 @@ function ps_slice(array $job): array {
     foreach (array_keys($xf) as $k) $applied[] = $k;
     $job['x_applied'] = $applied;
     $bed = $job['bed'];
-    $fil_json = function (array $slot, string $file, string $suffix = '') use ($v, $machine, $xf, $bed, $reset): string {
+    $fil_json = function (array $slot, string $file, string $suffix = '') use ($v, $machine, $xf, $bed, $reset, $p, $m): string {
         $prof = ps_filament_for($v, $machine, (string)$slot['material']);
         [$fv, $fname] = str_contains($prof, '|') ? explode('|', $prof, 2) : [$v, $prof];
         $fover = ['compatible_printers' => [$machine]];
@@ -1232,6 +1279,8 @@ function ps_slice(array $job): array {
             foreach ($f as $fk => $fv_) if (preg_match('/_plate_temp(_initial_layer)?$/', $fk) && (string)(((array)$fv_)[0] ?? '0') !== '0') $f[$fk] = [(string)$xf['bed_temperature']];
             foreach (['hot_plate_temp', 'hot_plate_temp_initial_layer', 'textured_plate_temp', 'textured_plate_temp_initial_layer'] as $fk) $f[$fk] = [(string)$xf['bed_temperature']];
         }
+        // Höchsttempo (21.12.2026): als Volumenfluss dieses Filaments — gilt für jede Druckbewegung, nur bremsen
+        if (isset($xf['max_speed'])) $f['filament_max_volumetric_speed'] = [ps_vol_cap((int)$xf['max_speed'], $p, $m, $f['filament_max_volumetric_speed'] ?? 0)];
         $f = ps_bed_temp_fill($f, $bed);   // Profil ohne Temperatur für diese Platte (Snapmaker U1, 17.11.2026)
         // Prusa-Startskripte lesen filament_notes[initial_tool] (MBL-Temperatur) — fehlt das Feld, bricht Orca mehrfarbig mit „Indexing an
         // empty vector variable“ ab (XL 5T, MK4/CORE One MMU3, CORE One INDX; Durchlauf aller gängigen Drucker 26.11.2026)
