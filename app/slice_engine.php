@@ -1637,6 +1637,31 @@ function ps_toolchanger_start(string $gcode, int $tool, string $label): void {
     rename("$gcode.tmp", $gcode);
 }
 
+/**
+ * Fertiger G-Code auf einem Werkzeugwechsler: Kopf $from und Kopf $to in der ganzen Datei tauschen (22.12.2026) — T-Zeilen, T-Angaben von
+ * M104/M109/M568/G10, EXTRUDER=/INDEX=/TOOL= und extruder/extruderN, wie ps_toolchanger_start. Anders als dort auch nach der ersten
+ * Schicht: Orca nennt ab Kopf 2 den Kopf bei jedem Heizbefehl. Es kommt keine Zeile dazu, Reihenfolge und Positionierung bleiben.
+ */
+function ps_gcode_move_head(string $gcode, int $from, int $to): void {
+    $sw = fn(int $n): int => $n === $from ? $to : ($n === $to ? $from : $n);
+    $in = fopen($gcode, 'r');
+    $out = fopen("$gcode.tmp", 'w');
+    while (($l = fgets($in)) !== false) {
+        // Fahrbefehle (fast alle Zeilen) und Kommentare unverändert
+        if ($l[0] === ';' || ($l[0] === 'G' && strncmp($l, 'G10 ', 4) !== 0) || trim($l) === '') { fwrite($out, $l); continue; }
+        $k = strpos($l, ';');
+        $code = $k === false ? rtrim($l, "\r\n") : substr($l, 0, $k);
+        $new = preg_replace_callback('/^T(\d+)\b/', fn($m) => 'T' . $sw((int)$m[1]), $code);
+        if (preg_match('/^(M104|M109|M568|G10)\b/', $new)) $new = preg_replace_callback('/\bT(\d+)\b/', fn($m) => 'T' . $sw((int)$m[1]), $new);
+        $new = preg_replace_callback('/\b(EXTRUDER|INDEX|TOOL)=(\d+)\b/i', fn($m) => $m[1] . '=' . $sw((int)$m[2]), $new);
+        $new = preg_replace_callback('/\b(HEATER|EXTRUDER)=extruder(\d*)\b/i', fn($m) => $m[1] . '=extruder' . (($x = $sw($m[2] === '' ? 0 : (int)$m[2])) ? $x : ''), $new);
+        if ($new === $code) fwrite($out, $l);
+        else fwrite($out, $new . ($k === false ? ' ; 3DSEARCH: Kopf ' . ($to + 1) . ' statt Kopf ' . ($from + 1) . "\n" : substr($l, $k)));
+    }
+    fclose($in); fclose($out);
+    rename("$gcode.tmp", $gcode);
+}
+
 function ps_insert_toolchange(string $gcode, int $tool, string $label): void {
     $in = fopen($gcode, 'r');
     $out = fopen("$gcode.tmp", 'w');
@@ -2490,8 +2515,17 @@ function ps_gcode_prepare(array $job): array {
     }
     fclose($in); fclose($out);
     $t = $job['gcode']['tools'] ?? [];
-    if (count($t) === 1 && (int)$t[0] !== 0) ps_remap_tools($gcode, [(int)$t[0] => [0, '']]);
-    if (isset($job['tool'])) {
+    // Werkzeugwechsler (22.12.2026, Druckstarts U1 mit cold_ext): der Startcode der Datei heizt und spült ihren eigenen Kopf. Ein T<n>
+    // dahinter hieße: Kopf 1 heiß, gedruckt wird mit dem kalten Kopf n → die ganze Datei auf den gewählten Kopf umschreiben.
+    // Bambu (T = Filament, M104 T = Düse) nicht: dort setzt der Startbefehl das Fach.
+    $tc = $job['printer']['vendor'] !== 'BBL' && ps_machine_toolchanger((string)$job['printer']['vendor'], (string)$job['printer']['machine']);
+    if ($tc && $t) {
+        $from = (int)$t[0];
+        // Ohne gewähltes Fach: Setzt der Startbefehl das Fach (App-Drucker 'seq'/'keep'), zählt er ab Kopf 1 — sonst bleibt die Datei, wie sie ist
+        $to = isset($job['tool']) ? (int)$job['tool'] : (empty($job['printer']['tools']) ? $from : 0);
+        if ($to !== $from) ps_gcode_move_head($gcode, $from, $to);
+    } elseif (count($t) === 1 && (int)$t[0] !== 0) ps_remap_tools($gcode, [(int)$t[0] => [0, '']]);
+    if (isset($job['tool']) && !($tc && $t)) {
         if (!empty($job['printer']['cfs']) && preg_match('/^T0\b/m', (string)file_get_contents($gcode, false, null, 0, 1048576)))
             ps_remap_tools($gcode, [0 => [(int)$job['tool'], (string)$job['slot']['label']]]);
         else ps_insert_toolchange($gcode, (int)$job['tool'], (string)$job['slot']['label']);
