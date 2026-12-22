@@ -1024,6 +1024,62 @@ function ps_cleanup(): void {
     foreach (glob(PS_THUMB_DIR . '/*/*.webp') ?: [] as $f) if (filemtime($f) < time() - 90 * 86400) @unlink($f);
 }
 
+/**
+ * Druckt die Datei mit einem kalten Kopf? (22.12.2026, viermal am Snapmaker U1 aus vier verschiedenen Ursachen) Geht sie Zeile für Zeile
+ * durch: aktiver Kopf (T<n>, ACTIVATE_EXTRUDER) und Solltemperatur je Kopf (M104/M109, SET_HEATER_TEMPERATURE, M568/G10 P<n>). Gezählt werden
+ * Druckbewegungen ab der ersten Schicht, bei denen der aktive Kopf ausdrücklich unter 170 °C gestellt ist (Klipper: min_extrude_temp) —
+ * dieselbe Regel wie „cold_ext“ in App und Agent. $other: nur zählen, wenn dabei ein anderer Kopf heizt (fertige Dateien: deren
+ * Startmakros können den aktiven Kopf heizen, ohne dass es dasteht). $unset: ein nie genannter Kopf gilt als kalt. Rückgabe [kalt, alle, kalter Kopf, heißer Kopf] (Köpfe ab 0).
+ */
+function ps_cold_head(string $gcode, int $heads, bool $other, bool $unset = false): array {
+    $in = fopen($gcode, 'r');
+    $tgt = []; $tool = 0; $layer = false; $cold = $all = 0; $who = $hot = null; $is = false;
+    while (($l = fgets($in)) !== false) {
+        $c = $l[0];
+        if ($c === ';') { if (!$layer && preg_match('/^;\s*(LAYER_CHANGE\b|CHANGE_LAYER\b|LAYER:\s*\d|layer \d|BEGIN_LAYER)/', $l)) $layer = true; continue; }
+        if ($c === 'G' && strncmp($l, 'G10 ', 4) !== 0) {
+            if (!$layer || !str_contains($l, 'E')) continue;
+            if (!preg_match('/^G[0-3]\s[^;]*\bE\+?(?=[\d.]*[1-9])[\d.]+/', $l) || !preg_match('/^[^;]*\s[XY]-?[\d.]/', $l)) continue;
+            $all++;
+            if ($is) { $cold++; $who ??= $tool; }
+            continue;
+        }
+        if ($c === 'T') { if (!preg_match('/^T(\d+)\b/', $l, $m) || (int)$m[1] >= $heads) continue; $tool = (int)$m[1]; }
+        elseif ($c === 'M' && preg_match('/^M10[49](?=[\s;]|$)([^;]*)/', $l, $m)) {
+            if (!preg_match('/\b[SR](\d+(?:\.\d+)?)/', $m[1], $s)) continue;
+            $n = preg_match('/\bT(\d+)/', $m[1], $x) ? (int)$x[1] : $tool;
+            if ($n < $heads) $tgt[$n] = (float)$s[1];
+        } elseif (($c === 'M' || $c === 'G') && preg_match('/^(?:M568|G10)\s[^;]*\bP(\d+)\b/', $l, $m)) {
+            if ((int)$m[1] < $heads && preg_match('/^[^;]*\bS(\d+(?:\.\d+)?)/', $l, $s)) $tgt[(int)$m[1]] = (float)$s[1];
+        } elseif ($c === 'S' && preg_match('/^SET_HEATER_TEMPERATURE\b[^;]*\bHEATER=extruder(\d*)\b/i', $l, $m)) {
+            if (preg_match('/\bTARGET=(\d+(?:\.\d+)?)/i', $l, $s)) $tgt[(int)$m[1]] = (float)$s[1];
+        } elseif ($c === 'A' && preg_match('/^ACTIVATE_EXTRUDER\b[^;]*\bEXTRUDER=extruder(\d*)\b/i', $l, $m)) $tool = (int)$m[1];
+        else continue;
+        // Kopf oder Temperatur hat sich geändert → neu bewerten
+        $max = $tgt ? max($tgt) : 0;
+        $is = (isset($tgt[$tool]) ? $tgt[$tool] < 170 : $unset) && (!$other || $max >= 170);
+        if ($is && $hot === null && $max >= 170) $hot = (int)array_search($max, $tgt);
+    }
+    fclose($in);
+    return [$cold, $all, $who, $hot];
+}
+/** Vor „fertig“: keine Datei herausgeben, die mit einem kalten Kopf druckt. Nur Drucker mit eigenem Heizer je Kopf (nicht Bambu: T = Filament). */
+function ps_cold_head_guard(array $job): void {
+    $v = (string)($job['printer']['vendor'] ?? ''); $mn = (string)($job['printer']['machine'] ?? '');
+    $f = ps_job_dir($job['id']) . '/out/plate_1.gcode';
+    if ($v === 'BBL' || $mn === '' || !is_file($f) || !ps_machine_toolchanger($v, $mn)) return;
+    $p = ps_flatten($v, 'machine', $mn);
+    if ((string)(((array)($p['single_extruder_multi_material'] ?? '0'))[0] ?? '0') === '1') return;   // ein Heizer, mehrere Filamente
+    $own = ($job['ext'] ?? '') === 'gcode';
+    // Datei ganz ohne T-Zeile: das T stammt von uns (ps_insert_toolchange), der Startcode hat den Kopf davor geheizt
+    [$cold, $all, $who, $hot] = ps_cold_head($f, count((array)$p['nozzle_diameter']), $own, $own && empty($job['gcode']['tools']));
+    // Wenige Züge am Ende einer Farbe mit schon abgesenktem Soll sind harmlos (der Kopf ist da noch heiß)
+    if (!$cold || ($cold < 50 && $cold < $all)) return;
+    $h = 'head ' . ($who + 1);
+    throw new RuntimeException("Stopped: $h would print cold" . ($hot !== null ? ' (head ' . ($hot + 1) . ' is heated instead)' : '')
+        . '. ' . ($own ? 'Please slice the file again.' : 'Please report this to AllMyPrinters.'));
+}
+
 /** Ältesten wartenden Auftrag slicen. false = nichts zu tun. */
 function ps_worker_run_one(): bool {
     $next = null;
@@ -1037,6 +1093,7 @@ function ps_worker_run_one(): bool {
     ps_job_save($next);
     try {
         $next = ($next['ext'] ?? '') === 'gcode' ? ps_gcode_prepare($next) : ps_slice($next);
+        ps_cold_head_guard($next);
         $next['status'] = 'done';
     } catch (Throwable $e) {
         $next['status'] = 'error';
