@@ -19,6 +19,7 @@
  *   AMP_LIMITS_FILE=…   (ab 1.0.18) JSON {free, agent, pro, ip} – allmyprinters.com schreibt es aus Admin → Abo; pro null = unbegrenzt.
  *                       Ein Agent schickt seinen signierten Plan (X-AMP-Plan) und zählt je Agent: mit Pro bis „pro“, sonst bis „agent“
  *                       (ab 1.0.23; fehlt der Wert, gilt „free“). „free“ und „ip“ gelten für die App ohne Agent.
+ *                       Ab 1.0.30 gilt „pro“ auch für eine App mit Pro: Sie schickt ihren eigenen signierten Plan (k 'app', plan 'pro').
  *                       Die Antwort auf a=slice nennt ab 1.0.23 left/limit (Rest für heute) sowie agent/pro.
  *   AMP_QUEUE_MAX=8     wartende/laufende Aufträge gesamt; je Gerät immer nur einer
  *   AMP_CORS=…          erlaubte Herkünfte für Browser-Aufrufe, durch Leerzeichen getrennt (Standard: Android- und iOS-App)
@@ -108,7 +109,10 @@ function amp_limits(): array {
     $c['agent'] ??= $c['free'];
     return $c;
 }
-/** Signierter Plan des Agenten (X-AMP-Plan) → [Kennung des Agenten, Pro oder Beta?], sonst null. App-Pläne (k) zählen nicht. */
+/**
+ * Signierter Plan (X-AMP-Plan) → [Kennung, Pro oder Beta?], sonst null. Vom Agenten: jeder Plan. Von der App ohne Agent (k 'app', ab 1.0.30): nur „pro“
+ * (gekauft in der App oder über ihren Agenten); „free“ und „beta“ zählen wie ohne Plan je Gerät und je Adresse.
+ */
 function amp_plan(): ?array {
     $t = (string)($_SERVER['HTTP_X_AMP_PLAN'] ?? '');
     if ($t === '' || strlen($t) > 4000 || !function_exists('sodium_crypto_sign_verify_detached')) return null;
@@ -119,7 +123,8 @@ function amp_plan(): ?array {
     if (!is_string($sig) || strlen($sig) !== SODIUM_CRYPTO_SIGN_BYTES || !is_string($body)) return null;
     try { if (!sodium_crypto_sign_verify_detached($sig, $parts[0], $pub)) return null; } catch (Throwable $e) { return null; }
     $p = json_decode($body, true);
-    if (!is_array($p) || ($p['v'] ?? 0) !== 1 || isset($p['k']) || (int)($p['exp'] ?? 0) < time() || !in_array($p['plan'] ?? '', ['free', 'pro', 'beta'], true)) return null;
+    if (!is_array($p) || ($p['v'] ?? 0) !== 1 || (int)($p['exp'] ?? 0) < time() || !in_array($p['plan'] ?? '', ['free', 'pro', 'beta'], true)) return null;
+    if (isset($p['k']) && ($p['k'] !== 'app' || $p['plan'] !== 'pro')) return null;
     return preg_match('/^[0-9a-f]{32}$/', (string)($p['h'] ?? '')) ? [(string)$p['h'], $p['plan'] !== 'free'] : null;
 }
 
