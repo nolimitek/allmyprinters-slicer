@@ -1817,15 +1817,29 @@ function ps_remap_tools(string $gcode, array $tools, bool $pad = false, bool $tc
  * nächste gültige Grenze in p.json schreiben und einmal neu slicen.
  */
 function ps_run_orca(string $dir, string $outdir, array $inputs, array $extra, string $plate, array $fils = [], string $arrange = '1'): array {
-    [$rc, $res] = ps_run_orca_once($dir, $outdir, $inputs, $extra, $plate, $fils, $arrange);
-    if ($rc === 0) return [$rc, $res];
-    $log = (string)@file_get_contents($outdir . '.log');
-    if (!preg_match_all('/^(\w+): (-?[\d.]+) not in range \[(-?[\d.e+]+),\s*(-?[\d.e+]+)\]/m', $log, $mm, PREG_SET_ORDER)) return [$rc, $res];
-    $p = json_decode((string)file_get_contents("$dir/p.json"), true);
-    foreach ($mm as [, $k, $v, $lo, $hi]) $p[$k] = (string)((float)$v < (float)$lo ? (float)$lo : (float)$hi);
-    file_put_contents("$dir/p.json", json_encode($p, JSON_UNESCAPED_SLASHES));
-    @rename($outdir . '.log', $outdir . '.first.log');
-    return ps_run_orca_once($dir, $outdir, $inputs, $extra, $plate, $fils, $arrange);
+    for ($n = 0; ; $n++) {
+        [$rc, $res] = ps_run_orca_once($dir, $outdir, $inputs, $extra, $plate, $fils, $arrange);
+        if ($rc === 0) return [$rc, $res];
+        $log = (string)@file_get_contents($outdir . '.log');
+        $fix = [];
+        if (preg_match_all('/^(\w+): (-?[\d.]+) not in range \[(-?[\d.e+]+),\s*(-?[\d.e+]+)\]/m', $log, $mm, PREG_SET_ORDER))
+            foreach ($mm as [, $k, $v, $lo, $hi]) $fix[$k] = (string)((float)$v < (float)$lo ? (float)$lo : (float)$hi);
+        // Variable Schichthöhe in der 3MF + Baum-Stützen (29.12.2026, „Grill Clips“): Orcas Vorgabe für Baum ist „organisch“, und das kann
+        // keine variable Schichthöhe. Mit der Hybrid-Art geht es, die Schichthöhen aus der Datei bleiben erhalten (an der Datei belegt).
+        if (str_contains($log, 'Variable layer height is not supported with Organic supports')) $fix['support_style'] = 'tree_hybrid';
+        $p = json_decode((string)file_get_contents("$dir/p.json"), true);
+        $fix = array_filter($fix, fn($v, $k) => ($p[$k] ?? null) !== $v, ARRAY_FILTER_USE_BOTH);
+        if (!$fix || $n >= 2) return [$rc, ps_orca_reason($res, $log)];
+        file_put_contents("$dir/p.json", json_encode(array_merge($p, $fix), JSON_UNESCAPED_SLASHES));
+        @rename($outdir . '.log', $outdir . ($n ? ".first$n.log" : '.first.log'));
+    }
+}
+
+/** „There are some incorrect slicing parameters in the 3mf …“ sagt nicht, woran es liegt; der Grund steht im Protokoll in der Zeile vor
+ *  „run found error, return -51“. */
+function ps_orca_reason(array $res, string $log): array {
+    if (preg_match('/^(?!warning:)([^\r\n]{8,300})\R+run found error, return -51\b/m', $log, $m)) $res['error_string'] = trim($m[1]);
+    return $res;
 }
 
 /** Ein Orca-Aufruf. Rückgabe [rc, result.json]. $plate: '0' = alle Platten, '1' = Platte 1. $fils: Filamentprofile in T-Reihenfolge. */
