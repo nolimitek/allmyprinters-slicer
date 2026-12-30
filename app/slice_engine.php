@@ -1303,6 +1303,12 @@ function ps_slice(array $job): array {
     $reset = $job['ext'] === '3mf' && !ps_orca_self_inherit() ? PS_3MF_RESET : [];   // erst ab Orca 2.5 (AllMyPrinters Slicer)
     if ($v === 'BBL') $reset = $reset ? ['p' => ['ooze_prevention' => '0']] : [];   // sonst scheitern U1-/XL-Projekte („incorrect slicing parameters“)
     $m += $reset['m'] ?? [];
+    // Kobra Max/Plus, Vyper, Wanhao D12-300 (30.12.2026): Orca bricht bei Marlin mit relativem E ab, wenn der Schichtwechsel kein „G92 E0“
+    // enthält („Relative extruder addressing requires …“) — in diesen Profilen fehlt es oder ist auskommentiert
+    $one = fn(string $k): string => (string)(((array)($m[$k] ?? ''))[0] ?? '');
+    if (in_array($one('gcode_flavor'), ['marlin', 'marlin2'], true) && $one('use_relative_e_distances') !== '0' && $v !== 'BBL'
+        && !preg_match('/^[ \t]*G92[ \t]*E(0(\.0*)?|\.0+)[ \t]*(;.*)?$/mi', $one('before_layer_change_gcode') . "\n" . $one('layer_change_gcode')))
+        $m['layer_change_gcode'] = ltrim($one('layer_change_gcode') . "\nG92 E0", "\n");
     $p += $reset['p'] ?? [];
     if (!empty($job['fils']) && ps_flush_in_header($machine) && ($fm = ps_flush_matrix($job, (float)($m['nozzle_volume'] ?? 0)))) {
         $p['flush_volumes_matrix'] = $fm[0];
@@ -1425,7 +1431,8 @@ function ps_slice(array $job): array {
             if ($rc === 0) break;
             // Turm über dem Bettrand: Orca sagt „unprintable area“ oder (Creality Hi, 26.11.2026) „Object conflicts“ + im Protokoll
             // „Prime tower is partially outside the printable area“ → nächste Turmposition probieren
-            $tower_out = str_contains((string)($res['error_string'] ?? ''), 'unprintable area') || str_contains((string)@file_get_contents("$dir/out.log"), 'Prime tower is partially outside');
+            // Orca ab 2.5.5 meldet den Turm neben kleinen Betten (Vorgabe X15/Y220) als „No object is fully inside the print volume“
+            $tower_out = preg_match('/unprintable area|fully inside the print volume/', (string)($res['error_string'] ?? '')) || str_contains((string)@file_get_contents("$dir/out.log"), 'Prime tower is partially outside');
             if ($arrange === '1' && !$tower_out) break;
         }
         $job['tower'] = $spot;
@@ -1623,7 +1630,8 @@ function ps_ff_full3mf(string $dir, string $gcode, string $model_id, bool $bbl =
  */
 function ps_tower_spots(array $area): array {
     $w = $h = 0.0;
-    foreach ($area as $pt) { $xy = explode('x', (string)$pt); $w = max($w, (float)$xy[0]); $h = max($h, (float)($xy[1] ?? 0)); }
+    // Manche Profile (Ender-3 V4) führen die Fläche als einen Text „0x0,220x0,…“ statt als Liste
+    foreach (explode(',', implode(',', $area)) as $pt) { $xy = explode('x', $pt); $w = max($w, (float)$xy[0]); $h = max($h, (float)($xy[1] ?? 0)); }
     return $w > 100 && $h > 100 ? [[(int)round($w - 65), 10], [10, 10]] : [];
 }
 

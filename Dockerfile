@@ -5,8 +5,8 @@
 # machine|process|filament). Dieselben Profile als JSON aus dem Quellcode genau dieser Version holen — Commit fest, git prüft
 # jeden Inhalt gegen seinen Hash. Läuft auf der Bau-Plattform (kein QEMU beim ARM64-Bau).
 FROM --platform=$BUILDPLATFORM alpine:3.20 AS profiles
-ARG ORCA_VERSION=2.5.2
-ARG ORCA_COMMIT=f92a7c065c5718b8ef1baac1cd704df2911238f4
+ARG ORCA_VERSION=2.5.5
+ARG ORCA_COMMIT=3c88cf761ea11187b6b7fb48b2e0dd85ddf8a49a
 RUN apk add --no-cache git \
  && git clone -q --depth 1 --branch "v${ORCA_VERSION}" --filter=blob:none --sparse https://github.com/OrcaSlicer/OrcaSlicer.git /src \
  && cd /src && git sparse-checkout set resources/profiles \
@@ -15,9 +15,9 @@ RUN apk add --no-cache git \
 
 FROM ubuntu:24.04
 
-ARG ORCA_VERSION=2.5.2
-ARG ORCA_SHA256_AMD64=22fa88884dec3fdbd29e90cba9912fcff6fb57a60b1bdc1a6c189c61a6b0a870
-ARG ORCA_SHA256_ARM64=297aa2d8a83e8ea0a26b39e383a00f992bc0e3c1076368cad79b35704502a254
+ARG ORCA_VERSION=2.5.5
+ARG ORCA_SHA256_AMD64=9b54233d2d9bea7f670a5a80db4b4c27c8368e9f07950832caf476ea811586d6
+ARG ORCA_SHA256_ARM64=7ab490c9a528a418dfbc894c34e933bf6d0678f3277bfc2f313d81507b1c1367
 ENV DEBIAN_FRONTEND=noninteractive LC_ALL=C.UTF-8 LANG=C.UTF-8
 # Optional näherer Paketspiegel beim Bauen (z. B. --build-arg APT_MIRROR=http://ftp.halifax.rwth-aachen.de/ubuntu)
 ARG APT_MIRROR=
