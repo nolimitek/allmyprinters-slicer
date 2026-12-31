@@ -1250,6 +1250,95 @@ function ps_flush_header(string $gcode, array $fils): ?int {
     return (int)max($mat);
 }
 
+/**
+ * 3MF mit mehreren Platten, in der die Bettgröße fehlt (31.12.2026, „Innenabschäumer“, 7 Platten ohne project_settings.config): Orca findet die Teile
+ * einer Platte über ihre Lage in einem Raster aus Bettgröße × 1,2 und nimmt ohne Angabe ein anderes Bett an → Platte 5 slicte ohne den Deckel, ohne Fehler.
+ * Größe ergänzen: die des Zieldruckers oder eine gängige, bei der alle Teile in ihrer Platte liegen und die Platten am besten mittig sitzen.
+ * Passt keine, bleibt die Datei, wie sie ist. $area = printable_area des Zieldruckers. Rückgabe: ergänzte Größe [B, T] oder null.
+ */
+function ps_3mf_bed_fix(string $path, array $area): ?array {
+    $z = new ZipArchive();
+    if ($z->open($path) !== true) return null;
+    $cfg = json_decode((string)$z->getFromName('Metadata/project_settings.config'), true);
+    $xml = @simplexml_load_string((string)$z->getFromName('Metadata/model_settings.config'));
+    $main = '3D/3dmodel.model';
+    if (($rels = $z->getFromName('_rels/.rels')) && preg_match('/Target="\/?([^"]+\.model)"/i', $rels, $mm)) $main = $mm[1];
+    $z->close();
+    $n = $xml ? count($xml->plate) : 0;
+    if ($n < 2 || !empty($cfg['printable_area'])) return null;
+    $at = [];
+    foreach (ps_3mf_scan($path, $main)['build'] as [$oid, $bm, $inst]) $at["$oid/$inst"] = [$bm[9], $bm[10]];
+    $pl = [];
+    for ($i = 0; $i < $n; $i++) foreach ($xml->plate[$i]->model_instance as $mi) {
+        $md = [];
+        foreach ($mi->metadata as $x) $md[(string)$x['key']] = (string)$x['value'];
+        if ($q = $at[($md['object_id'] ?? '') . '/' . (int)($md['instance_id'] ?? 0)] ?? null) $pl[$i][] = $q;
+    }
+    if (count($pl) < 2) return null;
+    $xy = array_map(fn($p) => array_map('floatval', explode('x', (string)$p)), $area);
+    $sizes = $xy && count($xy[0]) === 2 ? [[max(array_column($xy, 0)) - min(array_column($xy, 0)), max(array_column($xy, 1)) - min(array_column($xy, 1))]] : [];
+    foreach ([256, 270, 250, 220, 235, 180, 200, 300, 325, 330, 350, 360, 400, 420] as $b) $sizes[] = [(float)$b, (float)$b];
+    $sizes[] = [250.0, 210.0]; $sizes[] = [350.0, 320.0]; $sizes[] = [325.0, 320.0];   // Prusa MK3/MK4, Bambu H2D, H2S/H2C
+    $cols = (int)round(sqrt($n)); if (sqrt($n) > $cols) $cols++;   // Spalten wie Orca (compute_colum_count)
+    $best = null; $dev = INF;
+    foreach ($sizes as [$w, $d]) {
+        if ($w <= 0 || $d <= 0) continue;
+        $sum = 0.0;
+        foreach ($pl as $i => $qs) {
+            $ox = ($i % $cols) * $w * 1.2; $oy = -intdiv($i, $cols) * $d * 1.2;
+            $qx = array_column($qs, 0); $qy = array_column($qs, 1);
+            if (min($qx) < $ox || max($qx) > $ox + $w || min($qy) < $oy || max($qy) > $oy + $d) continue 2;
+            $sum += abs((min($qx) + max($qx)) / 2 - $ox - $w / 2) + abs((min($qy) + max($qy)) / 2 - $oy - $d / 2);
+        }
+        if ($sum < $dev - 0.01) { $dev = $sum; $best = [$w, $d]; }   // bei Gleichstand der Zieldrucker (steht vorn)
+    }
+    if (!$best || $z->open($path) !== true) return null;
+    [$w, $d] = array_map(fn($v) => rtrim(rtrim(sprintf('%.3F', $v), '0'), '.'), $best);
+    $z->addFromString('Metadata/project_settings.config', json_encode(['printable_area' => ['0x0', "{$w}x0", "{$w}x{$d}", "0x{$d}"]] + (is_array($cfg) ? $cfg : []), JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE));
+    return $z->close() ? $best : null;
+}
+
+/** Teile, die auf der gewählten Platte der 3MF gedruckt werden sollen (ohne weggelassene und nicht druckbare): ['objekt/instanz' => Name] */
+function ps_3mf_expect(string $path, int $plate, array $skip_inst): array {
+    $z = new ZipArchive();
+    if ($z->open($path) !== true) return [];
+    $xml = @simplexml_load_string((string)$z->getFromName('Metadata/model_settings.config'));
+    $main = '3D/3dmodel.model';
+    if (($rels = $z->getFromName('_rels/.rels')) && preg_match('/Target="\/?([^"]+\.model)"/i', $rels, $mm)) $main = $mm[1];
+    $z->close();
+    if (!$xml || !isset($xml->plate[$plate - 1])) return [];
+    $names = [];
+    foreach ($xml->object as $o) foreach ($o->metadata as $md) if ((string)$md['key'] === 'name') $names[(string)$o['id']] = (string)$md['value'];
+    $build = [];
+    foreach (ps_3mf_scan($path, $main)['build'] as [$oid, , $inst]) $build["$oid/$inst"] = true;   // printable="0" fehlt hier schon
+    $out = [];
+    foreach ($xml->plate[$plate - 1]->model_instance as $mi) {
+        $md = [];
+        foreach ($mi->metadata as $x) $md[(string)$x['key']] = (string)$x['value'];
+        $k = ($md['object_id'] ?? '') . '/' . (int)($md['instance_id'] ?? 0);
+        if (isset($build[$k]) && !in_array($k, $skip_inst, true)) $out[$k] = $names[$md['object_id']] ?? '#' . $md['object_id'];
+    }
+    return $out;
+}
+
+/** Namen der Teile, die im G-Code von Platte $pl fehlen; [] = vollständig oder nicht feststellbar (keine Kennzeichnung) */
+function ps_teile_fehlen(string $out, string $pl, array $soll): array {
+    $g = is_file("$out/plate_$pl.gcode") ? "$out/plate_$pl.gcode" : "$out/plate_1.gcode";
+    $ist = is_file($g) ? ps_gcode_parts($g) : [];
+    if (!$ist || count($ist) >= count($soll)) return [];
+    $rest = array_values($soll);
+    foreach ($ist as $n) if (($i = array_search($n, $rest, true)) !== false) unset($rest[$i]);
+    return array_values($rest) ?: ['?'];
+}
+
+/** Teile im fertigen G-Code („; printing object <Name> id:<n> copy <m>“): ['id/kopie' => Name], leer = nicht gekennzeichnet */
+function ps_gcode_parts(string $gcode): array {
+    $out = [];
+    foreach (explode("\n", (string)shell_exec("grep -a '^; printing object .* id:[0-9]* copy [0-9]*' " . escapeshellarg($gcode) . ' | sort -u')) as $l)
+        if (preg_match('/^; printing object (.*) id:(\d+) copy (\d+)/', $l, $m)) $out["$m[2]/$m[3]"] = $m[1];
+    return $out;
+}
+
 function ps_slice(array $job): array {
     $dir = ps_job_dir($job['id']);
     $v = $job['printer']['vendor']; $machine = $job['printer']['machine'];
@@ -1353,6 +1442,10 @@ function ps_slice(array $job): array {
         file_put_contents($file, json_encode($f, JSON_UNESCAPED_SLASHES));
         return $prof;
     };
+    // Alle Teile der Platte müssen in den G-Code (31.12.2026, ps_teile_fehlen): dazu kennzeichnet Orca die Teile (nur Kommentare; 64 Profile haben das aus)
+    $soll = $job['ext'] === '3mf' ? ps_3mf_expect("$dir/{$job['file']}", (int)($job['info3mf']['plate'] ?? 1), $job['info3mf']['skip_inst'] ?? []) : [];
+    if (count($soll) > 1) $p['gcode_label_objects'] = '1';
+    if ($job['ext'] === '3mf') ps_3mf_bed_fix("$dir/{$job['file']}", (array)($m['printable_area'] ?? []));
     foreach (['m' => $m, 'p' => $p] as $k => $d) file_put_contents("$dir/$k.json", json_encode($d, JSON_UNESCAPED_SLASHES));
     $multi = !empty($job['fils']);
     $fil_files = ["$dir/f.json"];
@@ -1448,14 +1541,28 @@ function ps_slice(array $job): array {
     else [$rc, $res] = ps_run_orca($dir, "$dir/out", $inputs, array_merge($xstl, $xs), '0', $fil_files);
     // Mehrfarbig gibt es keinen Rückfall: der Geometrie-Weg verliert die Farbzuordnung
     if ($rc !== 0 && $multi) throw new RuntimeException('multicolor: ' . ($res['error_string'] ?? ($rc === 124 ? 'Zeitlimit überschritten' : "Orca rc=$rc")));
+    // Slicen gelungen, aber ein Teil fehlt: neu anordnen, sonst (einfarbig) über die Geometrie wie bei einem Fehler
+    if ($rc === 0 && count($soll) > 1 && ($weg = ps_teile_fehlen("$dir/out", $pl, $soll))) {
+        $rc = 1; $res = ['error_string' => count($weg) . ' of ' . count($soll) . ' parts are missing after slicing: ' . mb_substr(implode(', ', $weg), 0, 160)];
+        if (!$auto && empty($job['rearranged'])) {
+            [$rc2] = ps_run_orca($dir, "$dir/out_neu", $inputs, array_merge($x3, $xs), $pl, $fil_files, '1');
+            if ($rc2 === 0 && !ps_teile_fehlen("$dir/out_neu", $pl, $soll)) { $rc = 0; $job['rearranged'] = true; rename("$dir/out", "$dir/out_alt"); rename("$dir/out_neu", "$dir/out"); }
+        }
+        if ($rc !== 0 && $multi) throw new RuntimeException($res['error_string']);
+    }
     if ($rc !== 0 && $job['ext'] === '3mf') {
         // Rückfall: Projekt aus neuerem Bambu Studio (2.7: „Unknown label object id“, Segfault ohne Metadaten) →
         // Geometrie selbst auslesen, je Objekt eine STL, Designer-Werte bleiben über PS_3MF_KEEP erhalten
         $first = $res['error_string'] ?? "rc=$rc";
-        $conv = ps_3mf_to_stls("$dir/{$job['file']}", "$dir/geo", $i3['plate_objs'] ?? null, array_fill_keys($i3['skip_inst'] ?? [], true));
+        $conv = ps_3mf_to_stls("$dir/{$job['file']}", "$dir/geo", $i3['plate_objs'] ?? null, array_fill_keys($i3['skip_inst'] ?? [], true), $soll);
         if ($conv['files']) {
             [$rc, $res] = ps_run_orca($dir, "$dir/out_geo", $conv['files'], $xs, '0', $fil_files);
             $job['fallback'] = ['reason' => mb_substr($first, 0, 160), 'objects' => count($conv['files']), 'skipped' => $conv['skipped'], 'single' => $as_single];
+            // Passt so nicht alles aufs Bett, legt Orca still eine zweite Platte an — gedruckt würde nur die erste (31.12.2026)
+            if ($rc === 0 && is_file("$dir/out_geo/plate_2.gcode")) {
+                if (($p['print_sequence'] ?? '') === 'by object') throw new RuntimeException('An error occurred when auto-arranging object(s).');   // zu wenig Abstand für ein Teil nach dem anderen
+                throw new RuntimeException('overflow:' . count(ps_gcode_parts("$dir/out_geo/plate_1.gcode")) . '/' . count($conv['files']));
+            }
             if ($rc === 0) { @rename("$dir/out", "$dir/out_3mf"); rename("$dir/out_geo", "$dir/out"); }
         }
     }
@@ -2042,7 +2149,7 @@ function ps_3mf_write_mesh(string $zip, string $entry, string $id, array $m, $fh
  * Drehung aus dem Projekt. Teile, die keine normalen Teile sind (Modifier, Negativ-Teile, Stützen-Maler
  * laut model_settings.config), fallen weg. Rückgabe ['files' => [...], 'skipped' => n].
  */
-function ps_3mf_to_stls(string $path, string $outdir, ?array $only = null, array $skip_inst = []): array {
+function ps_3mf_to_stls(string $path, string $outdir, ?array $only = null, array $skip_inst = [], array $soll = []): array {
     @mkdir($outdir);
     $z = new ZipArchive();
     if ($z->open($path) !== true) return ['files' => [], 'skipped' => 0];
@@ -2067,6 +2174,7 @@ function ps_3mf_to_stls(string $path, string $outdir, ?array $only = null, array
         // Nur Objekte von Platte 1 — sonst lagen die Teile aller Platten zusammen auf einem Bett
         if ($only !== null && !in_array((string)$oid, $only, true)) continue;
         if (isset($skip_inst["$oid/$inst"])) continue;   // vom Nutzer weggelassen
+        if ($soll && !isset($soll["$oid/$inst"])) continue;   // Kopie dieses Objekts auf einer anderen Platte (31.12.2026)
         $f = "$outdir/object_" . ($i + 1) . '.stl';
         $fh = fopen($f, 'wb');
         fwrite($fh, str_pad('3DSEARCH 3mf fallback', 80, ' ') . pack('V', 0));
